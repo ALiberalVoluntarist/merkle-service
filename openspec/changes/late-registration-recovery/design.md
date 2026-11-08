@@ -91,13 +91,16 @@ A `/watch` after mining therefore made the record permanent. The update path
 now uses `TTLDontUpdate`; record creation keeps the namespace default. The SQL
 backend never touched `expires_at` on re-add and is unchanged.
 
-### 7. One flag, default on
+### 7. One flag, default off
 
 `block.lateRegistrationRecovery` gates stamping, re-read and serving together.
 Half states are harmless (marks nobody reads, or a reader that finds no marks),
-but one switch is simpler to operate. Default true: the feature closes a
-correctness gap, costs no round trips, and the storage cost is bounded by
-registered txids × postMineTTLSec.
+but one switch is simpler to operate. Default false: the producers emit
+`stumpInline` and `txidSetHash`, which every callback-delivery replica must
+understand first (an older one would POST a STUMP without proof bytes and key
+dedup the old way), so the rollout order is callback-delivery, then enable the
+flag on api-server and subtree-worker. The all-in-one binary upgrades
+atomically and can enable it at once.
 
 ## Risks / Trade-offs
 
@@ -109,3 +112,25 @@ registered txids × postMineTTLSec.
 - `/watch` is unauthenticated by default; the mark exposes only the registered
   txid's own merkle path, which is public chain data and was already obtainable
   by registering in time.
+
+### 8. Dedup identity, retries and failure handling (review fixes)
+
+Delivery-side dedup keyed STUMPs on (block, subtree, URL, type) and
+BLOCK_PROCESSED on (block, URL, type). A late callback bypassed the check but
+still recorded that key, so if it was delivered before the regular callback
+to the same URL the regular one was dropped — and a re-driven work item that
+picked up a new registrant lost it the same way. STUMP and BLOCK_PROCESSED
+now carry `txidSetHash`, the order-independent hash of the registrant txids
+they serve, and the delivery service appends it to the key: late callbacks
+(set = one txid) and regular callbacks (set = every registrant at lookup)
+never collide, identical retries still dedup, and a retry whose set grew is
+delivered.
+
+With retries safe, a failed post-mark re-read fails the work item instead of
+being logged, and `/watch` answers 503 when the recovery pair cannot be
+queued (arcade retries non-permanent failures; `Add` is idempotent).
+`/reprocess` no longer writes marks: a one-URL re-emit must not overwrite a
+live mark with a block that lost a reorg. On Postgres the mark is read under
+`SELECT ... FOR UPDATE` so a worker's mark write cannot slip between the mark
+read and the URL insert, and marks are written set-wise in chunks rather than
+one row per round trip.

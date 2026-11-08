@@ -5,7 +5,7 @@ Serve a /watch that arrives after its txid's block was processed, using the
 mined mark left on the registration record, without reprocessing the block.
 Traces to requirements.md "arcade receives callback with STUMP in block".
 
-## Requirements
+## ADDED Requirements
 
 ### Requirement: Serve late registrations from the mined mark
 When `/watch` stores a registration on a record that carries a mined mark and
@@ -34,8 +34,18 @@ publish failure SHALL be logged and counted.
 
 #### Scenario: Publish failure
 - **WHEN** the callback-topic publish fails
-- **THEN** /watch still answers 200, the registration is stored, and the
-  failure is counted as `merkle_late_registration_total{outcome="publish_failed"}`
+- **THEN** /watch answers 503 with the registration stored, so a retrying
+  client re-submits and the recovery runs again; the failure is counted as
+  `merkle_late_registration_total{outcome="publish_failed"}`
+
+### Requirement: Recovery callbacks carry their own dedup identity
+Late-registration STUMP and BLOCK_PROCESSED messages SHALL carry `txidSetHash`
+(the registrant-set hash of the one txid), so their delivery dedup keys never
+equal those of the subtree's regular callbacks to the same URL.
+
+#### Scenario: Late STUMP delivered before the regular one
+- **WHEN** a late-registration STUMP for txid T to URL U is delivered before the subtree's regular STUMP to U
+- **THEN** the regular STUMP is still delivered
 
 ### Requirement: Late /watch keeps the post-mine TTL
 `Add` on an existing registration record SHALL NOT change the record's TTL.

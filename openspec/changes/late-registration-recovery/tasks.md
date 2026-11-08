@@ -32,7 +32,7 @@
       mark is present and recovery is on; 200 regardless of publish outcome
 - [x] 4.2 `Server.SetLateRegistrationDeps`; callback producer in
       `cmd/api-server` and `cmd/merkle-service`
-- [x] 4.3 `block.lateRegistrationRecovery` (default true, env
+- [x] 4.3 `block.lateRegistrationRecovery` (default false, env
       `BLOCK_LATE_REGISTRATION_RECOVERY`); `config.yaml` documentation
 - [x] 4.4 `merkle_late_registration_total{outcome}`
 
@@ -47,3 +47,14 @@
       nothing; publish failure → 200
 - [x] 5.4 callback: inline preferred over ref; kafka: field round trip and
       omitempty; latereg: message shape; config: default and env override
+
+## 6. Review fixes
+
+- [x] 6.1 kafka/callback: `txidSetHash` on STUMP and BLOCK_PROCESSED; dedup key
+      appends it; latereg and the subtree worker set it
+- [x] 6.2 store/sql: mark read under `FOR UPDATE`; set-wise chunked mark writes
+- [x] 6.3 block: re-read failure fails the work item; `/reprocess` TTL-only
+- [x] 6.4 api: 503 on recovery publish failure
+- [x] 6.5 config: default false; rollout order documented
+- [x] 6.6 specs: delta headings match the base specs; callback-dedup delta
+

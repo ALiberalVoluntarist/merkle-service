@@ -42,8 +42,16 @@ hand at zero additional round trips.
   shipped `aerospike.conf`, so a late `/watch` silently made a post-mine record
   permanent.
 - Config `block.lateRegistrationRecovery` (env
-  `BLOCK_LATE_REGISTRATION_RECOVERY`), default true, gating stamping, re-read
-  and serving together. Metric `merkle_late_registration_total{outcome}`.
+  `BLOCK_LATE_REGISTRATION_RECOVERY`), default false (opt-in: upgrade
+  callback-delivery first), gating stamping, re-read and serving together.
+  Metric `merkle_late_registration_total{outcome}`.
+- STUMP and BLOCK_PROCESSED messages carry `txidSetHash`; the delivery service
+  appends it to the dedup key so late-registration callbacks and regular
+  callbacks never suppress each other, and a re-driven work item whose
+  registrant set grew is delivered.
+- `/watch` answers 503 when the recovery pair cannot be queued; `/reprocess`
+  does not write marks; a failed post-mark re-read fails the work item; on
+  Postgres the mark is read under the row lock and marks are written set-wise.
 
 ## Capabilities
 
