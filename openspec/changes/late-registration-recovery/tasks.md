@@ -1,0 +1,49 @@
+# Tasks: late-registration-recovery
+
+## 1. Store
+
+- [x] 1.1 `store.MinedMark`; `RegistrationStore.AddReturningMined` and
+      `BatchMarkMined` (existing signatures unchanged, `Add` delegates)
+- [x] 1.2 Aerospike: mark bins `mb`/`mh`/`ms`/`mp`; `BatchMarkMined` as
+      TouchOp + 4 PutOps per chunk; `AddReturningMined` reads the bins in the
+      CAS loop's Get; update path uses `TTLDontUpdate`
+- [x] 1.3 SQL: migration `0010_registration_mined_mark.sql` (four nullable
+      columns); `readMinedMark`; `BatchMarkMined` as a prepared per-row UPDATE
+      in one transaction
+
+## 2. Block path
+
+- [x] 2.1 `ProcessBlockSubtree(subtreeIndex, markMined)`: build one single-tx
+      STUMP per registered txid, `BatchMarkMined` instead of `BatchUpdateTTL`
+      when enabled; re-read marked txids and return `LateRegistrations`
+- [x] 2.2 Worker: pass index and flag; publish late registrations after the
+      subtree's own callbacks (re-drive on publish failure)
+
+## 3. Transport and delivery
+
+- [x] 3.1 `CallbackTopicMessage.StumpInline` (omitempty)
+- [x] 3.2 callback-delivery prefers `StumpInline` over `StumpRef`
+- [x] 3.3 `internal/latereg`: `Messages` / `Publish` build the STUMP +
+      BLOCK_PROCESSED pair (`BypassDedup`, `expectedSubtreeIndices=[idx]`)
+
+## 4. API and wiring
+
+- [x] 4.1 `handleWatch` uses `AddReturningMined`; publishes the pair when a
+      mark is present and recovery is on; 200 regardless of publish outcome
+- [x] 4.2 `Server.SetLateRegistrationDeps`; callback producer in
+      `cmd/api-server` and `cmd/merkle-service`
+- [x] 4.3 `block.lateRegistrationRecovery` (default true, env
+      `BLOCK_LATE_REGISTRATION_RECOVERY`); `config.yaml` documentation
+- [x] 4.4 `merkle_late_registration_total{outcome}`
+
+## 5. Tests
+
+- [x] 5.1 store: SQLite round trip and TTL preservation; Aerospike integration
+      round trip with record TTL check
+- [x] 5.2 block: marks match independently built single-tx STUMPs; re-read
+      finds a mid-processing registration; recovery off keeps the TTL-only
+      path; reprocess does not re-read; worker publishes the pair
+- [x] 5.3 api: mined → pair published; unmined / disabled / no producer →
+      nothing; publish failure → 200
+- [x] 5.4 callback: inline preferred over ref; kafka: field round trip and
+      omitempty; latereg: message shape; config: default and env override
