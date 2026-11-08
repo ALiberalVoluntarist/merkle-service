@@ -217,8 +217,8 @@ func TestProcessBlockSubtree_ReReadFindsRegistrationThatLandedDuringProcessing(t
 		t.Fatalf("LateRegistrations = %+v, want exactly the URL that landed mid-processing", result.LateRegistrations)
 	}
 	late := result.LateRegistrations[0]
-	if late.URL != lateURLC || late.Token != "tok-c" {
-		t.Errorf("late registration = %s/%s, want %s/tok-c", late.URL, late.Token, lateURLC)
+	if late.URL != lateURLC || late.Token != "tok-c" || late.TxID != f.txids[1] {
+		t.Errorf("late registration = %s/%s for %s, want %s/tok-c for %s", late.URL, late.Token, late.TxID, lateURLC, f.txids[1])
 	}
 	if want := regStore.marked[f.txids[1]]; !bytes.Equal(late.Mark.Path, want.Path) || late.Mark.BlockHash != want.BlockHash {
 		t.Errorf("late registration carries a different mark than the one written for its txid")
@@ -276,7 +276,7 @@ func TestPublishLateRegistrations_EmitsStumpAndBlockProcessed(t *testing.T) {
 
 	mark := store.MinedMark{BlockHash: "blk-late", BlockHeight: 42, SubtreeIndex: 7, Path: []byte{0x0a, 0x0b, 0x0c}}
 	wm := &kafka.SubtreeWorkMessage{BlockHash: "blk-late", BlockHeight: 42, SubtreeIndex: 7}
-	err := s.publishLateRegistrations(context.Background(), wm, []LateRegistration{{URL: lateURLC, Token: "tok-c", Mark: mark}})
+	err := s.publishLateRegistrations(context.Background(), wm, []LateRegistration{{TxID: "tx-late", URL: lateURLC, Token: "tok-c", Mark: mark}})
 	if err != nil {
 		t.Fatalf("publishLateRegistrations: %v", err)
 	}
@@ -293,7 +293,8 @@ func TestPublishLateRegistrations_EmitsStumpAndBlockProcessed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode: %v", err)
 		}
-		if decoded.CallbackURL != lateURLC || decoded.CallbackToken != "tok-c" || !decoded.BypassDedup || decoded.BlockHash != "blk-late" {
+		if decoded.CallbackURL != lateURLC || decoded.CallbackToken != "tok-c" || !decoded.BypassDedup || decoded.BlockHash != "blk-late" ||
+			decoded.TxIDSetHash != kafka.TxIDSetHash([]string{"tx-late"}) {
 			t.Errorf("message %+v: wrong URL/token/dedup/block", decoded)
 		}
 		switch decoded.Type {
@@ -328,7 +329,7 @@ func TestPublishLateRegistrations_PublishFailureIsAnError(t *testing.T) {
 	s.callbackProducer = kafka.NewTestProducer(cbMock, "callback-test", s.Logger)
 
 	wm := &kafka.SubtreeWorkMessage{BlockHash: "blk-late"}
-	err := s.publishLateRegistrations(context.Background(), wm, []LateRegistration{{URL: lateURLC, Mark: store.MinedMark{BlockHash: "blk-late", Path: []byte{1}}}})
+	err := s.publishLateRegistrations(context.Background(), wm, []LateRegistration{{TxID: "tx-late", URL: lateURLC, Mark: store.MinedMark{BlockHash: "blk-late", Path: []byte{1}}}})
 	if err == nil {
 		t.Fatal("expected an error when the callback publish fails")
 	}

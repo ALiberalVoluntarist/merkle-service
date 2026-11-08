@@ -687,7 +687,7 @@ func (s *SubtreeWorkerService) decrementCounterAndMaybeEmit(ctx context.Context,
 // BLOCK_PROCESSED pair a late /watch receives.
 func (s *SubtreeWorkerService) publishLateRegistrations(ctx context.Context, workMsg *kafka.SubtreeWorkMessage, late []LateRegistration) error {
 	for _, l := range late {
-		if err := latereg.Publish(ctx, s.callbackProducer, l.URL, l.Token, l.Mark); err != nil {
+		if err := latereg.Publish(ctx, s.callbackProducer, l.TxID, l.URL, l.Token, l.Mark); err != nil {
 			metrics.IncLateRegistration(metrics.OutcomePublishFailed)
 			return fmt.Errorf("publishing late-registration callbacks for %s in block %s subtree %d: %w",
 				l.URL, workMsg.BlockHash, workMsg.SubtreeIndex, err)
@@ -754,6 +754,7 @@ func (s *SubtreeWorkerService) publishSubtreeCallbacks(ctx context.Context, work
 			CallbackToken: result.CallbackTokens[callbackURL],
 			Type:          kafka.CallbackStump,
 			BlockHash:     workMsg.BlockHash,
+			TxIDSetHash:   kafka.TxIDSetHash(result.CallbackGroups[callbackURL]),
 			SubtreeHash:   workMsg.SubtreeHash,
 			SubtreeIndex:  workMsg.SubtreeIndex,
 			StumpRef:      stumpRef,

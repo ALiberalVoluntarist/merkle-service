@@ -26,7 +26,7 @@ func (f *fakePublisher) PublishBatch(_ context.Context, entries []kafka.BatchEnt
 var testMark = store.MinedMark{BlockHash: "blk", BlockHeight: 42, SubtreeIndex: 3, Path: []byte{1, 2, 3}}
 
 func TestMessages_StumpAndBlockProcessedForOneURL(t *testing.T) {
-	entries, err := Messages("https://arcade.example/cb", "tok", testMark)
+	entries, err := Messages("tx-late", "https://arcade.example/cb", "tok", testMark)
 	if err != nil {
 		t.Fatalf("Messages: %v", err)
 	}
@@ -50,6 +50,9 @@ func TestMessages_StumpAndBlockProcessedForOneURL(t *testing.T) {
 		len(processed.ExpectedSubtreeIndices) != 1 || processed.ExpectedSubtreeIndices[0] != 3 {
 		t.Errorf("BLOCK_PROCESSED message = %+v", processed)
 	}
+	if want := kafka.TxIDSetHash([]string{"tx-late"}); stumpMsg.TxIDSetHash != want || processed.TxIDSetHash != want {
+		t.Errorf("TxIDSetHash = %q / %q, want %q (the one txid's set)", stumpMsg.TxIDSetHash, processed.TxIDSetHash, want)
+	}
 	for i, e := range entries {
 		if e.Key == "" {
 			t.Errorf("entry %d has an empty partition key", i)
@@ -62,7 +65,7 @@ func TestMessages_StumpAndBlockProcessedForOneURL(t *testing.T) {
 
 func TestPublish_SendsBothEntries(t *testing.T) {
 	p := &fakePublisher{}
-	if err := Publish(context.Background(), p, "https://arcade.example/cb", "", testMark); err != nil {
+	if err := Publish(context.Background(), p, "tx-late", "https://arcade.example/cb", "", testMark); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	if len(p.entries) != 2 {
@@ -72,7 +75,7 @@ func TestPublish_SendsBothEntries(t *testing.T) {
 
 func TestPublish_PropagatesPublisherError(t *testing.T) {
 	want := errors.New("kafka down")
-	err := Publish(context.Background(), &fakePublisher{err: want}, "https://arcade.example/cb", "", testMark)
+	err := Publish(context.Background(), &fakePublisher{err: want}, "tx-late", "https://arcade.example/cb", "", testMark)
 	if !errors.Is(err, want) {
 		t.Fatalf("Publish error = %v, want %v", err, want)
 	}

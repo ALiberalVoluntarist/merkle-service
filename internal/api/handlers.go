@@ -188,7 +188,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	if mined {
 		outcome := metrics.OutcomeDisabled
 		if s.lateRegistrationEnabled && s.callbackProducer != nil {
-			if pubErr := latereg.Publish(r.Context(), s.callbackProducer, req.CallbackURL, req.CallbackToken, mark); pubErr != nil {
+			if pubErr := latereg.Publish(r.Context(), s.callbackProducer, req.TxID, req.CallbackURL, req.CallbackToken, mark); pubErr != nil {
 				s.Logger.Warn("late registration: failed to publish STUMP and BLOCK_PROCESSED",
 					logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL),
 					logfields.BlockHash(mark.BlockHash), "error", pubErr)

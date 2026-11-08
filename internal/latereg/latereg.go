@@ -21,15 +21,18 @@ type Publisher interface {
 
 // Messages returns the callback-topic entries that serve one late
 // registration: a STUMP carrying the txid's single-tx path inline, and a
-// BLOCK_PROCESSED whose expected set names just that subtree. Both bypass
-// delivery-side dedup, like /reprocess output, because the URL may already
-// have received this block's callbacks for other txids and the dedup key
-// (block, subtree, URL, type) would otherwise swallow these.
+// BLOCK_PROCESSED whose expected set names just that subtree. Both carry the
+// TxIDSetHash of {txid}, so their dedup keys never collide with the subtree's
+// regular callbacks to the same URL (which would otherwise suppress whichever
+// arrived second), and both bypass the delivery-side dedup check so a
+// repeated late /watch for the same txid — e.g. after a failed delivery — is
+// served again, like /reprocess output.
 //
 // No block enrichment (merkle root, coinbase BUMP) is attached: the api-server
 // has no block metadata. The consumer falls back to a datahub for it, exactly
 // as it does for BLOCK_PROCESSED from a producer that could not build it.
-func Messages(callbackURL, callbackToken string, mark store.MinedMark) ([]kafka.BatchEntry, error) {
+func Messages(txid, callbackURL, callbackToken string, mark store.MinedMark) ([]kafka.BatchEntry, error) {
+	setHash := kafka.TxIDSetHash([]string{txid})
 	stumpMsg := &kafka.CallbackTopicMessage{
 		CallbackURL:   callbackURL,
 		CallbackToken: callbackToken,
@@ -37,6 +40,7 @@ func Messages(callbackURL, callbackToken string, mark store.MinedMark) ([]kafka.
 		BlockHash:     mark.BlockHash,
 		SubtreeIndex:  mark.SubtreeIndex,
 		StumpInline:   mark.Path,
+		TxIDSetHash:   setHash,
 		BypassDedup:   true,
 	}
 	processedMsg := &kafka.CallbackTopicMessage{
@@ -45,6 +49,7 @@ func Messages(callbackURL, callbackToken string, mark store.MinedMark) ([]kafka.
 		Type:                   kafka.CallbackBlockProcessed,
 		BlockHash:              mark.BlockHash,
 		ExpectedSubtreeIndices: []int{mark.SubtreeIndex},
+		TxIDSetHash:            setHash,
 		BypassDedup:            true,
 	}
 	entries := make([]kafka.BatchEntry, 0, 2)
@@ -59,8 +64,8 @@ func Messages(callbackURL, callbackToken string, mark store.MinedMark) ([]kafka.
 }
 
 // Publish sends the messages from Messages in one batch.
-func Publish(ctx context.Context, p Publisher, callbackURL, callbackToken string, mark store.MinedMark) error {
-	entries, err := Messages(callbackURL, callbackToken, mark)
+func Publish(ctx context.Context, p Publisher, txid, callbackURL, callbackToken string, mark store.MinedMark) error {
+	entries, err := Messages(txid, callbackURL, callbackToken, mark)
 	if err != nil {
 		return err
 	}

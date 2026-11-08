@@ -54,6 +54,7 @@ type SubtreeResult struct {
 // LateRegistration is one registration found by the post-mark re-read; see
 // SubtreeResult.LateRegistrations.
 type LateRegistration struct {
+	TxID  string
 	URL   string
 	Token string
 	Mark  store.MinedMark
@@ -344,7 +345,7 @@ func ProcessBlockSubtree(
 					if _, ok := known[e.URL]; ok {
 						continue
 					}
-					late = append(late, LateRegistration{URL: e.URL, Token: e.Token, Mark: marks[txid]})
+					late = append(late, LateRegistration{TxID: txid, URL: e.URL, Token: e.Token, Mark: marks[txid]})
 				}
 			}
 		}

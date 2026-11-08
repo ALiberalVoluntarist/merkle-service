@@ -1333,15 +1333,28 @@ func buildIdempotencyKey(msg *kafka.CallbackTopicMessage) string {
 // dedupKeyForMessage returns the dedup key for a message.
 func dedupKeyForMessage(msg *kafka.CallbackTopicMessage) string {
 	if msg.Type == kafka.CallbackBlockProcessed {
-		return msg.BlockHash
+		return withSetHash(msg.BlockHash, msg)
 	}
 	if msg.Type == kafka.CallbackStump {
-		return msg.BlockHash + ":" + strconv.Itoa(msg.SubtreeIndex)
+		return withSetHash(msg.BlockHash+":"+strconv.Itoa(msg.SubtreeIndex), msg)
 	}
 	if len(msg.TxIDs) > 0 {
 		return hashTxIDs(msg.TxIDs)
 	}
 	return msg.TxID
+}
+
+// withSetHash scopes a block- or subtree-level dedup key to the registrant set
+// the message was built for (CallbackTopicMessage.TxIDSetHash), so a
+// late-registration callback for one txid and the regular callback for the
+// whole subtree never dedup against each other, and a re-driven work item
+// whose registrant set grew is delivered. Messages from producers that
+// predate the field keep the bare key.
+func withSetHash(key string, msg *kafka.CallbackTopicMessage) string {
+	if msg.TxIDSetHash == "" {
+		return key
+	}
+	return key + ":" + msg.TxIDSetHash
 }
 
 // hashTxIDs produces a stable hash of a txid set for use as dedup/idempotency keys.

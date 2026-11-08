@@ -943,6 +943,25 @@ func TestDedupKeyForMessage(t *testing.T) {
 			expected: "blockhash:3",
 		},
 		{
+			name: "STUMP with a registrant set hash is scoped to that set",
+			msg: &kafka.CallbackTopicMessage{
+				Type:         kafka.CallbackStump,
+				BlockHash:    testBlockHash,
+				SubtreeIndex: 3,
+				TxIDSetHash:  "abcd",
+			},
+			expected: "blockhash:3:abcd",
+		},
+		{
+			name: "BLOCK_PROCESSED with a registrant set hash is scoped to that set",
+			msg: &kafka.CallbackTopicMessage{
+				Type:        kafka.CallbackBlockProcessed,
+				BlockHash:   "block123",
+				TxIDSetHash: "abcd",
+			},
+			expected: "block123:abcd",
+		},
+		{
 			name: "batched SEEN uses TxIDs hash",
 			msg: &kafka.CallbackTopicMessage{
 				Type:  kafka.CallbackSeenOnNetwork,
