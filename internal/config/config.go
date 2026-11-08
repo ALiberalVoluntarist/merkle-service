@@ -592,8 +592,10 @@ type BlockConfig struct {
 	// txids once to catch registrations that landed mid-processing, and the
 	// api-server serves a /watch that arrives after its block was processed
 	// from that mark with a STUMP and a BLOCK_PROCESSED to the registering URL
-	// only — no block reprocessing. nil or true enables; an explicit false
-	// disables both the stamping and the serving. Use
+	// only — no block reprocessing. Off unless explicitly true: the producers
+	// emit StumpInline and TxIDSetHash, which every callback-delivery replica
+	// must understand first (an older one would POST a STUMP without proof
+	// bytes), so upgrade delivery, then enable. Use
 	// LateRegistrationRecoveryEnabled to read it.
 	LateRegistrationRecovery *bool `yaml:"lateRegistrationRecovery" mapstructure:"lateregistrationrecovery"`
 }
@@ -608,10 +610,10 @@ func (b BlockConfig) EmitExpectedStumpSetEnabled() bool {
 }
 
 // LateRegistrationRecoveryEnabled reports whether late registration recovery
-// is on. nil (unset, including a zero-valued BlockConfig) means enabled; only
-// an explicit false disables. See BlockConfig.LateRegistrationRecovery.
+// is on. nil (unset, including a zero-valued BlockConfig) means disabled; only
+// an explicit true enables. See BlockConfig.LateRegistrationRecovery.
 func (b BlockConfig) LateRegistrationRecoveryEnabled() bool {
-	return b.LateRegistrationRecovery == nil || *b.LateRegistrationRecovery
+	return b.LateRegistrationRecovery != nil && *b.LateRegistrationRecovery
 }
 
 // CallbackConfig holds callback delivery configuration.
@@ -882,8 +884,8 @@ func registerDefaults(v *viper.Viper) {
 	v.SetDefault("block.batchgetconcurrency", 4)
 	// Off-switch, not a rollout gate — see BlockConfig.EmitExpectedStumpSet.
 	v.SetDefault("block.emitexpectedstumpset", true)
-	// Off-switch — see BlockConfig.LateRegistrationRecovery.
-	v.SetDefault("block.lateregistrationrecovery", true)
+	// Opt-in — see BlockConfig.LateRegistrationRecovery.
+	v.SetDefault("block.lateregistrationrecovery", false)
 
 	// Callback
 	v.SetDefault("callback.maxretries", 5)

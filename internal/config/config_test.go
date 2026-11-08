@@ -955,9 +955,9 @@ func TestLoad_CallbackMaxBodyBytesEnvOverride(t *testing.T) {
 	}
 }
 
-// TestLoad_LateRegistrationRecovery_DefaultTrue: late registration recovery is
-// on unless an operator turns it off.
-func TestLoad_LateRegistrationRecovery_DefaultTrue(t *testing.T) {
+// TestLoad_LateRegistrationRecovery_DefaultFalse: late registration recovery
+// is opt-in (the callback-delivery consumer must be upgraded first).
+func TestLoad_LateRegistrationRecovery_DefaultFalse(t *testing.T) {
 	clearConfigEnv(t)
 	isolateFromRepoConfig(t)
 
@@ -968,13 +968,13 @@ func TestLoad_LateRegistrationRecovery_DefaultTrue(t *testing.T) {
 	if cfg.Block.LateRegistrationRecovery == nil {
 		t.Fatal("Block.LateRegistrationRecovery: expected non-nil after Load() (default registered), got nil")
 	}
-	if !cfg.Block.LateRegistrationRecoveryEnabled() {
-		t.Error("Block.LateRegistrationRecoveryEnabled(): expected true by default, got false")
+	if cfg.Block.LateRegistrationRecoveryEnabled() {
+		t.Error("Block.LateRegistrationRecoveryEnabled(): expected false by default, got true")
 	}
 }
 
-// TestLoad_LateRegistrationRecovery_EnvOverride: an explicit "false" is the
-// only way to disable, and an explicit "true" round-trips.
+// TestLoad_LateRegistrationRecovery_EnvOverride: an explicit "true" is the
+// only way to enable, and an explicit "false" round-trips.
 func TestLoad_LateRegistrationRecovery_EnvOverride(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1003,15 +1003,15 @@ func TestLoad_LateRegistrationRecovery_EnvOverride(t *testing.T) {
 }
 
 // TestBlockConfig_LateRegistrationRecoveryEnabled_ZeroValue locks in the
-// nil-means-enabled contract for a BlockConfig built without Load().
+// nil-means-disabled contract for a BlockConfig built without Load().
 func TestBlockConfig_LateRegistrationRecoveryEnabled_ZeroValue(t *testing.T) {
 	var b BlockConfig
-	if !b.LateRegistrationRecoveryEnabled() {
-		t.Error("zero-valued BlockConfig: expected LateRegistrationRecoveryEnabled() true, got false")
-	}
-	off := false
-	b.LateRegistrationRecovery = &off
 	if b.LateRegistrationRecoveryEnabled() {
-		t.Error("explicit false: expected LateRegistrationRecoveryEnabled() false, got true")
+		t.Error("zero-valued BlockConfig: expected LateRegistrationRecoveryEnabled() false, got true")
+	}
+	on := true
+	b.LateRegistrationRecovery = &on
+	if !b.LateRegistrationRecoveryEnabled() {
+		t.Error("explicit true: expected LateRegistrationRecoveryEnabled() true, got false")
 	}
 }

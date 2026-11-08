@@ -495,10 +495,12 @@ block:
   # marked txids once to catch registrations that landed mid-processing, and
   # /watch serves a late registration from the mark with one STUMP (inline)
   # and one BLOCK_PROCESSED to the registering URL only. Needs postMineTTLSec
-  # > 0 (the mark lives on the record). Disabling turns off both the stamping
-  # and the serving.
+  # > 0 (the mark lives on the record). Off by default: enable only once every
+  # callback-delivery replica runs a version that understands stumpInline and
+  # txidSetHash (an older one would POST a STUMP without proof bytes). The
+  # all-in-one binary upgrades atomically and can enable it at once.
   # Env: BLOCK_LATE_REGISTRATION_RECOVERY
-  lateRegistrationRecovery: true
+  lateRegistrationRecovery: false
 
 # ---------------------------------------------------------------------------
 # Callback Delivery
