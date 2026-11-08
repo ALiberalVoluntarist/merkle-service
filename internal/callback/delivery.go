@@ -1313,13 +1313,17 @@ func readBodyCapped(r io.Reader, max int64) ([]byte, bool) {
 	return buf, n > 0
 }
 
-// buildIdempotencyKey creates a unique key for a callback delivery.
+// buildIdempotencyKey creates a unique key for a callback delivery (sent as
+// X-Idempotency-Key). STUMP and BLOCK_PROCESSED keys are scoped to the
+// registrant set like the dedup key, so a receiver that honors the header
+// does not drop a late-registration proof, or a re-driven proof for a grown
+// set, as a repeat of the regular one.
 func buildIdempotencyKey(msg *kafka.CallbackTopicMessage) string {
 	if msg.Type == kafka.CallbackBlockProcessed {
-		return msg.BlockHash + ":" + string(msg.Type)
+		return withSetHash(msg.BlockHash, msg) + ":" + string(msg.Type)
 	}
 	if msg.Type == kafka.CallbackStump {
-		return msg.BlockHash + ":" + strconv.Itoa(msg.SubtreeIndex) + ":STUMP"
+		return withSetHash(msg.BlockHash+":"+strconv.Itoa(msg.SubtreeIndex), msg) + ":STUMP"
 	}
 	if len(msg.TxIDs) > 0 {
 		return hashTxIDs(msg.TxIDs) + ":" + string(msg.Type)
