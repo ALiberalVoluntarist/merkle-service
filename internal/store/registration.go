@@ -151,6 +151,11 @@ func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) err
 			wp.RecordExistsAction = as.UPDATE
 			wp.GenerationPolicy = as.EXPECT_GEN_EQUAL
 			wp.Generation = generation
+			// Keep whatever TTL the record carries. Expiration 0 means
+			// "namespace default-ttl", and the shipped aerospike.conf sets
+			// default-ttl 0 (never expire), so a /watch that landed after the
+			// block path had set the post-mine TTL made the record permanent.
+			wp.Expiration = as.TTLDontUpdate
 		}
 
 		bins := as.BinMap{callbacksBin: next}
