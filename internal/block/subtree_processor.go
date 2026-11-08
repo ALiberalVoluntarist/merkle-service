@@ -43,6 +43,20 @@ type SubtreeResult struct {
 	SubtreeHash string
 	// StumpData is the serialized STUMP binary (BRC-0074 format).
 	StumpData []byte
+	// LateRegistrations are (URL, token) pairs that registered one of this
+	// subtree's txids while the subtree was being processed — after the
+	// registration lookup and before the mined mark was written — so they are
+	// in neither CallbackGroups nor the mark-based /watch recovery (their Add
+	// saw no mark yet). The caller serves them the way a late /watch is served.
+	LateRegistrations []LateRegistration
+}
+
+// LateRegistration is one registration found by the post-mark re-read; see
+// SubtreeResult.LateRegistrations.
+type LateRegistration struct {
+	URL   string
+	Token string
+	Mark  store.MinedMark
 }
 
 // ProcessBlockSubtree processes a single subtree within a block: retrieves the
@@ -68,11 +82,19 @@ type SubtreeResult struct {
 // seenCounter, when non-nil, has its records for the subtree's registered
 // txids batch-deleted: a seen counter tracks pre-mine propagation, so the
 // mined event makes it dead weight. Best-effort like the TTL update above it.
+//
+// markMined, when true (and postMineTTLSec > 0), stamps each registered txid's
+// record with a mined mark — subtreeIndex, the block, and a STUMP for just
+// that txid — in the same batched write as the TTL, and re-reads the marked
+// txids once so registrations that landed during processing are returned as
+// LateRegistrations. This is late registration recovery; see
+// BlockConfig.LateRegistrationRecovery.
 func ProcessBlockSubtree(
 	ctx context.Context,
 	subtreeHash string,
 	blockHeight uint64,
 	blockHash string,
+	subtreeIndex int,
 	dataHubURL string,
 	dhClient *datahub.Client,
 	subtreeStore store.SubtreeStore,
@@ -80,6 +102,7 @@ func ProcessBlockSubtree(
 	regCache RegCache,
 	batchSem chan struct{},
 	postMineTTLSec int,
+	markMined bool,
 	filterURL string,
 	overrideToken string,
 	seenCounter store.SeenCounterStore,
@@ -240,15 +263,41 @@ func ProcessBlockSubtree(
 	// 6.9: Group txids by callback URL.
 	callbackGroups := stump.GroupByCallback(registrationsByTxID)
 
-	// 6.11: Batch update registration TTLs (skip if postMineTTLSec is 0).
+	// 6.11: Post-mine TTL, and the mined mark when late registration recovery
+	// is on (skip both if postMineTTLSec is 0). The mark — this block and
+	// subtree plus a STUMP for just that txid — rides on the same batched
+	// write the TTL already needed, so a /watch that arrives after this block
+	// was processed can be served from the record instead of reprocessing the
+	// block. Building the single-tx STUMP reuses the tree above: one Build per
+	// registered txid, each proportional to the tree height.
+	var marks map[string]store.MinedMark
 	if postMineTTLSec > 0 {
-		registeredTxids := make([]string, 0, len(registrations))
-		for txid := range registrations {
-			registeredTxids = append(registeredTxids, txid)
-		}
 		ttl := time.Duration(postMineTTLSec) * time.Second
-		if err := regStore.BatchUpdateTTL(registeredTxids, ttl); err != nil {
-			logger.Warn("failed to batch update TTLs (ensure Aerospike namespace has nsup-period configured)", "error", err)
+		if markMined {
+			marks = make(map[string]store.MinedMark, len(registeredIndices))
+			for idx, txid := range registeredIndices {
+				single := stump.Build(blockHeight, leaves, internalNodes, map[int]string{idx: txid})
+				if single == nil {
+					continue
+				}
+				marks[txid] = store.MinedMark{
+					BlockHash:    blockHash,
+					BlockHeight:  blockHeight,
+					SubtreeIndex: subtreeIndex,
+					Path:         single.Encode(),
+				}
+			}
+			if err := regStore.BatchMarkMined(marks, ttl); err != nil {
+				logger.Warn("failed to batch mark registrations mined (ensure Aerospike namespace has nsup-period configured)", "error", err)
+			}
+		} else {
+			registeredTxids := make([]string, 0, len(registrations))
+			for txid := range registrations {
+				registeredTxids = append(registeredTxids, txid)
+			}
+			if err := regStore.BatchUpdateTTL(registeredTxids, ttl); err != nil {
+				logger.Warn("failed to batch update TTLs (ensure Aerospike namespace has nsup-period configured)", "error", err)
+			}
 		}
 	}
 
@@ -269,18 +318,52 @@ func ProcessBlockSubtree(
 		}
 	}
 
+	// 6.13: Registrations that landed between the lookup in 6.4 and the mark
+	// write in 6.11 are in neither the callback groups nor the mark-based
+	// /watch recovery (their Add read the record before the mark existed).
+	// Read the marked txids once more and hand any URL the groups don't
+	// already cover back to the caller. Live path only: a /reprocess is
+	// scoped to one URL and must not deliver to anyone else.
+	var late []LateRegistration
+	if filterURL == "" && len(marks) > 0 {
+		markedTxids := make([]string, 0, len(marks))
+		for txid := range marks {
+			markedTxids = append(markedTxids, txid)
+		}
+		current, err := batchGetWithSem(ctx, markedTxids, regStore, batchSem)
+		if err != nil {
+			logger.Warn("failed to re-read registrations after mined mark; a registration that landed during processing is left to the caller's recovery",
+				logfields.SubtreeHash(subtreeHash), logfields.BlockHash(blockHash), "error", err)
+		} else {
+			for txid, entries := range current {
+				known := make(map[string]struct{}, len(registrationsByTxID[txid]))
+				for _, u := range registrationsByTxID[txid] {
+					known[u] = struct{}{}
+				}
+				for _, e := range entries {
+					if _, ok := known[e.URL]; ok {
+						continue
+					}
+					late = append(late, LateRegistration{URL: e.URL, Token: e.Token, Mark: marks[txid]})
+				}
+			}
+		}
+	}
+
 	logger.Info(
 		"processed block subtree",
 		logfields.SubtreeHash(subtreeHash),
 		logfields.BlockHash(blockHash),
 		"registeredTxids", len(registrations),
+		"lateRegistrations", len(late),
 	)
 
 	return &SubtreeResult{
-		CallbackGroups: callbackGroups,
-		CallbackTokens: urlTokens,
-		SubtreeHash:    subtreeHash,
-		StumpData:      stumpData,
+		CallbackGroups:    callbackGroups,
+		CallbackTokens:    urlTokens,
+		SubtreeHash:       subtreeHash,
+		StumpData:         stumpData,
+		LateRegistrations: late,
 	}, nil
 }
 

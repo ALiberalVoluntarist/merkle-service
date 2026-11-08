@@ -122,12 +122,12 @@ func TestProcessBlockSubtree_FilterURL_ScopesToRequester(t *testing.T) {
 
 	result, err := ProcessBlockSubtree(
 		context.Background(),
-		subtreeHash, 1, "blk-fix", server.URL,
+		subtreeHash, 1, "blk-fix", 0, server.URL,
 		datahub.NewClient(5, 0, testLogger()),
 		subtreeStore,
 		regStore,
 		nil, nil,
-		0,
+		0, false,
 		urlA, "tok-a-override",
 		nil,
 		testLogger(),
@@ -173,12 +173,12 @@ func TestProcessBlockSubtree_FilterURL_NoMatch(t *testing.T) {
 
 	result, err := ProcessBlockSubtree(
 		context.Background(),
-		subtreeHash, 1, "blk-fix", server.URL,
+		subtreeHash, 1, "blk-fix", 0, server.URL,
 		datahub.NewClient(5, 0, testLogger()),
 		subtreeStore,
 		regStore,
 		nil, nil,
-		0,
+		0, false,
 		"https://requester.example/cb", "",
 		nil,
 		testLogger(),
