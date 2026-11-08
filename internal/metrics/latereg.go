@@ -35,6 +35,14 @@ func init() {
 	Registry.MustRegister(
 		LateRegistrationTotal,
 	)
+	// Pre-create the series an operator watches, so /metrics shows them at 0
+	// from startup instead of only after the first late registration — a
+	// quiet deployment is otherwise indistinguishable from one where the
+	// feature is off. OutcomeNotMined is never incremented (see handleWatch)
+	// and is deliberately left out.
+	for _, outcome := range []string{OutcomeDelivered, OutcomePublishFailed, OutcomeDisabled, OutcomeRaceDelivered} {
+		LateRegistrationTotal.WithLabelValues(outcome)
+	}
 }
 
 // IncLateRegistration records one late-registration outcome.
