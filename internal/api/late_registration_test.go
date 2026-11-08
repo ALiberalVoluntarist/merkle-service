@@ -147,14 +147,17 @@ func TestHandleWatch_RecoveryDisabledPublishesNothing(t *testing.T) {
 // TestHandleWatch_PublishFailureStillRegisters: the registration succeeded
 // before the publish, so a Kafka failure is reported in logs and metrics but
 // the caller still gets 200.
-func TestHandleWatch_PublishFailureStillRegisters(t *testing.T) {
+// TestHandleWatch_PublishFailureIs503ButRegisters: the registration is kept,
+// but the caller is told to retry because nothing else will deliver the
+// recovery pair.
+func TestHandleWatch_PublishFailureIs503ButRegisters(t *testing.T) {
 	pub := &capturingPublisher{err: errors.New("kafka unavailable")}
 	rs := &fakeRegStore{mark: lateMark, mined: true}
 	router := newLateRegRouter(rs, pub, true)
 
 	w := postWatch(router, lateWatchBody())
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 despite publish failure, got %d", w.Code)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on publish failure, got %d", w.Code)
 	}
 	if len(rs.added) != 1 {
 		t.Errorf("registration not stored: %+v", rs.added)

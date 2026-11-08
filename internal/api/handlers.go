@@ -182,20 +182,24 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	// built a STUMP for this URL and never will: the subscriber would be left
 	// to /reprocess the whole block. Serve it from the mark instead — one
 	// STUMP (the txid's own path, inline) and one BLOCK_PROCESSED naming that
-	// subtree, to this URL only. The registration itself has already
-	// succeeded, so a publish failure is logged and counted, and the response
-	// stays 200.
+	// subtree, to this URL only. The registration is stored either way, but
+	// if the pair cannot be queued nothing else will ever deliver it, so that
+	// case answers 503: a client that retries non-permanent failures (arcade
+	// does) re-submits, Add is idempotent, and the recovery runs again.
 	if mined {
 		outcome := metrics.OutcomeDisabled
 		if s.lateRegistrationEnabled && s.callbackProducer != nil {
 			if pubErr := latereg.Publish(r.Context(), s.callbackProducer, req.TxID, req.CallbackURL, req.CallbackToken, mark); pubErr != nil {
-				s.Logger.Warn("late registration: failed to publish STUMP and BLOCK_PROCESSED",
+				metrics.IncLateRegistration(metrics.OutcomePublishFailed)
+				s.Logger.Warn("late registration: failed to publish STUMP and BLOCK_PROCESSED; asking the caller to retry",
 					logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL),
 					logfields.BlockHash(mark.BlockHash), "error", pubErr)
-				outcome = metrics.OutcomePublishFailed
-			} else {
-				outcome = metrics.OutcomeDelivered
+				writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{
+					Error: "registration stored but its callbacks could not be queued; retry",
+				})
+				return
 			}
+			outcome = metrics.OutcomeDelivered
 		}
 		metrics.IncLateRegistration(outcome)
 	}
