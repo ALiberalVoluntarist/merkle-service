@@ -15,6 +15,7 @@ import (
 
 	"github.com/bsv-blockchain/merkle-service/internal/datahub"
 	"github.com/bsv-blockchain/merkle-service/internal/kafka"
+	"github.com/bsv-blockchain/merkle-service/internal/latereg"
 	"github.com/bsv-blockchain/merkle-service/internal/logfields"
 	"github.com/bsv-blockchain/merkle-service/internal/metrics"
 	"github.com/bsv-blockchain/merkle-service/internal/ssrfguard"
@@ -141,9 +142,11 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Store registration
+	// Store registration. The same read the store performs before its CAS
+	// write also returns the record's mined mark, if the block path has
+	// already stamped one — see late registration recovery below.
 	addStart := time.Now()
-	err := s.regStore.Add(req.TxID, req.CallbackURL, req.CallbackToken)
+	mark, mined, err := s.regStore.AddReturningMined(req.TxID, req.CallbackURL, req.CallbackToken)
 	metrics.ObserveDB(s.backendLabel(), metrics.StoreRegistration, metrics.OpAdd, addStart, err)
 	if err != nil {
 		// F-050: surface the per-txid callback cap as a 429 so the caller can
@@ -174,10 +177,34 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Late registration recovery. A mined mark means this txid's block was
+	// processed before this registration existed, so the block path never
+	// built a STUMP for this URL and never will: the subscriber would be left
+	// to /reprocess the whole block. Serve it from the mark instead — one
+	// STUMP (the txid's own path, inline) and one BLOCK_PROCESSED naming that
+	// subtree, to this URL only. The registration itself has already
+	// succeeded, so a publish failure is logged and counted, and the response
+	// stays 200.
+	if mined {
+		outcome := metrics.OutcomeDisabled
+		if s.lateRegistrationEnabled && s.callbackProducer != nil {
+			if pubErr := latereg.Publish(r.Context(), s.callbackProducer, req.CallbackURL, req.CallbackToken, mark); pubErr != nil {
+				s.Logger.Warn("late registration: failed to publish STUMP and BLOCK_PROCESSED",
+					logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL),
+					logfields.BlockHash(mark.BlockHash), "error", pubErr)
+				outcome = metrics.OutcomePublishFailed
+			} else {
+				outcome = metrics.OutcomeDelivered
+			}
+		}
+		metrics.IncLateRegistration(outcome)
+	}
+
 	// Success log so a txid's /watch registration is searchable — before this
 	// the only way to confirm a registration went through was to find it
 	// missing from a later SEEN/callback-related log line.
-	s.Logger.Info("registration accepted", logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL))
+	s.Logger.Info("registration accepted", logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL),
+		"mined", mined)
 
 	writeJSON(w, http.StatusOK, WatchResponse{
 		Status:  "ok",
