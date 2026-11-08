@@ -15,15 +15,40 @@ type CallbackEntry struct {
 	Token string
 }
 
+// MinedMark is what the block path leaves on a registration record once its
+// txid has been seen in a block: the block, the subtree, and a STUMP for that
+// one txid. A registration that arrives after the block was processed can
+// then be served from the record instead of reprocessing the block (late
+// registration recovery). It lives as long as the post-mine TTL.
+type MinedMark struct {
+	// BlockHash is the display-order hex hash of the block.
+	BlockHash string
+	// BlockHeight is the block's height.
+	BlockHeight uint64
+	// SubtreeIndex is the zero-based index of the subtree within the block.
+	SubtreeIndex int
+	// Path is a BRC-0074 STUMP containing exactly this txid as a txid leaf.
+	Path []byte
+}
+
 // RegistrationStore maps a txid to the set of callback (URL, token) entries
 // registered for it. Add is set-insert keyed on URL: re-registering the same
 // (txid, url) pair refreshes the token and is otherwise a no-op.
 type RegistrationStore interface {
 	Add(txid, callbackURL, callbackToken string) error
+	// AddReturningMined is Add that also returns the record's mined mark, as
+	// read in the same round trip Add already spends, so the caller can tell
+	// a registration that arrived after its block was processed and serve it.
+	// mined is false when no mark has been stamped.
+	AddReturningMined(txid, callbackURL, callbackToken string) (mark MinedMark, mined bool, err error)
 	Get(txid string) ([]CallbackEntry, error)
 	BatchGet(txids []string) (map[string][]CallbackEntry, error)
 	UpdateTTL(txid string, ttl time.Duration) error
 	BatchUpdateTTL(txids []string, ttl time.Duration) error
+	// BatchMarkMined sets the post-mine TTL and stamps each txid's mined mark
+	// in the same batched write BatchUpdateTTL would have spent on the TTL
+	// alone. Best-effort like BatchUpdateTTL.
+	BatchMarkMined(marks map[string]MinedMark, ttl time.Duration) error
 }
 
 // StumpStore provides content-addressed STUMP payload storage with

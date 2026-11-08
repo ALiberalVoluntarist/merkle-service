@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -27,10 +28,21 @@ func newRegistrationStore(db *sql.DB, d *dialect, maxCallbacksPerTxID int) *regi
 	return &registrationStore{db: db, d: d, maxCallbacksPerTxID: maxCallbacksPerTxID}
 }
 
-// Add registers callbackURL + callbackToken for txid. Re-adding an
-// already-known URL refreshes the token (set semantics on URL, idempotent
-// on the row). When maxCallbacksPerTxID > 0, exceeding the cap returns
-// store.ErrMaxCallbacksPerTxIDExceeded — the API layer maps this to HTTP 429.
+// Add registers callbackURL + callbackToken for txid. It is
+// AddReturningMined with the mined mark discarded.
+func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
+	_, _, err := s.AddReturningMined(txid, callbackURL, callbackToken)
+	return err
+}
+
+// AddReturningMined registers callbackURL + callbackToken for txid and
+// returns the row's mined mark (see BatchMarkMined) when one is set, so a
+// registration arriving after its block was processed can be served from it.
+// Re-adding an already-known URL refreshes the token (set semantics on URL,
+// idempotent on the row). When maxCallbacksPerTxID > 0, exceeding the cap
+// returns store.ErrMaxCallbacksPerTxIDExceeded — the API layer maps this to
+// HTTP 429. expires_at is never touched here: INSERT ... ON CONFLICT DO
+// NOTHING leaves the post-mine TTL of an existing row alone.
 //
 // Concurrency: on Postgres we acquire a SELECT ... FOR UPDATE on the parent
 // `registrations` row before counting and inserting, so two concurrent Add
@@ -38,12 +50,12 @@ func newRegistrationStore(db *sql.DB, d *dialect, maxCallbacksPerTxID int) *regi
 // On SQLite the database serializes writers globally (BEGIN IMMEDIATE in the
 // driver), so the count-then-insert pair is already atomic without an
 // explicit lock.
-func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
+func (s *registrationStore) AddReturningMined(txid, callbackURL, callbackToken string) (storepkg.MinedMark, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return storepkg.MinedMark{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -52,7 +64,12 @@ func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
 		s.d.placeholder(1), s.d.onConflictDoNothing,
 	)
 	if _, err := tx.ExecContext(ctx, insertReg, txid); err != nil {
-		return fmt.Errorf("insert registration: %w", err)
+		return storepkg.MinedMark{}, false, fmt.Errorf("insert registration: %w", err)
+	}
+
+	mark, mined, markErr := s.readMinedMark(ctx, tx, txid)
+	if markErr != nil {
+		return storepkg.MinedMark{}, false, markErr
 	}
 
 	if s.maxCallbacksPerTxID > 0 {
@@ -62,7 +79,7 @@ func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
 			lockQ := fmt.Sprintf("SELECT 1 FROM registrations WHERE txid = %s FOR UPDATE", s.d.placeholder(1)) //nolint:gosec // placeholder from internal function
 			var dummy int
 			if err := tx.QueryRowContext(ctx, lockQ, txid).Scan(&dummy); err != nil {
-				return fmt.Errorf("lock registration: %w", err)
+				return storepkg.MinedMark{}, false, fmt.Errorf("lock registration: %w", err)
 			}
 		}
 
@@ -83,22 +100,22 @@ func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
 				s.d.placeholder(1), s.d.placeholder(2), s.d.placeholder(3),
 			)
 			if _, updateErr := tx.ExecContext(ctx, updateTokenQ, callbackToken, txid, callbackURL); updateErr != nil {
-				return fmt.Errorf("refresh callback token: %w", updateErr)
+				return storepkg.MinedMark{}, false, fmt.Errorf("refresh callback token: %w", updateErr)
 			}
-			return tx.Commit()
+			return mark, mined, tx.Commit()
 		case sql.ErrNoRows:
 			// fall through to count + insert
 		default:
-			return fmt.Errorf("probe registration url: %w", err)
+			return storepkg.MinedMark{}, false, fmt.Errorf("probe registration url: %w", err)
 		}
 
 		countQ := fmt.Sprintf("SELECT COUNT(*) FROM registration_urls WHERE txid = %s", s.d.placeholder(1)) //nolint:gosec // placeholder from internal function
 		var count int
 		if err := tx.QueryRowContext(ctx, countQ, txid).Scan(&count); err != nil {
-			return fmt.Errorf("count registration urls: %w", err)
+			return storepkg.MinedMark{}, false, fmt.Errorf("count registration urls: %w", err)
 		}
 		if count >= s.maxCallbacksPerTxID {
-			return storepkg.ErrMaxCallbacksPerTxIDExceeded
+			return storepkg.MinedMark{}, false, storepkg.ErrMaxCallbacksPerTxIDExceeded
 		}
 	}
 
@@ -110,9 +127,43 @@ func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
 		s.d.placeholder(1), s.d.placeholder(2), s.d.placeholder(3),
 	)
 	if _, err := tx.ExecContext(ctx, insertURL, txid, callbackURL, callbackToken); err != nil {
-		return fmt.Errorf("insert registration url: %w", err)
+		return storepkg.MinedMark{}, false, fmt.Errorf("insert registration url: %w", err)
 	}
-	return tx.Commit()
+	return mark, mined, tx.Commit()
+}
+
+// readMinedMark reads the mined mark columns of a registrations row inside
+// the caller's transaction. mined is false when the row has no mark.
+func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid string) (storepkg.MinedMark, bool, error) {
+	q := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
+		"SELECT mined_block_hash, mined_block_height, mined_subtree_index, mined_path FROM registrations WHERE txid = %s",
+		s.d.placeholder(1),
+	)
+	var (
+		blockHash sql.NullString
+		height    sql.NullInt64
+		index     sql.NullInt64
+		path      []byte
+	)
+	if err := tx.QueryRowContext(ctx, q, txid).Scan(&blockHash, &height, &index, &path); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storepkg.MinedMark{}, false, nil
+		}
+		return storepkg.MinedMark{}, false, fmt.Errorf("read mined mark: %w", err)
+	}
+	if !blockHash.Valid || blockHash.String == "" || len(path) == 0 {
+		return storepkg.MinedMark{}, false, nil
+	}
+	h := height.Int64
+	if h < 0 {
+		h = 0
+	}
+	return storepkg.MinedMark{
+		BlockHash:    blockHash.String,
+		BlockHeight:  uint64(h),
+		SubtreeIndex: int(index.Int64),
+		Path:         path,
+	}, true, nil
 }
 
 func (s *registrationStore) Get(txid string) ([]storepkg.CallbackEntry, error) {
@@ -235,4 +286,38 @@ func (s *registrationStore) BatchUpdateTTL(txids []string, ttl time.Duration) er
 		}
 	}
 	return nil
+}
+
+// BatchMarkMined sets the post-mine TTL and the mined mark on each txid's row
+// in one transaction. The marks are per registered txid (a small set), so a
+// row-by-row prepared UPDATE is sufficient.
+func (s *registrationStore) BatchMarkMined(marks map[string]storepkg.MinedMark, ttl time.Duration) error {
+	if len(marks) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	q := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
+		"UPDATE registrations SET expires_at = %s, mined_block_hash = %s, mined_block_height = %s, "+
+			"mined_subtree_index = %s, mined_path = %s WHERE txid = %s",
+		s.d.intervalSeconds(int(ttl.Seconds())),
+		s.d.placeholder(1), s.d.placeholder(2), s.d.placeholder(3), s.d.placeholder(4), s.d.placeholder(5),
+	)
+	stmt, err := tx.PrepareContext(ctx, q)
+	if err != nil {
+		return fmt.Errorf("prepare mined mark update: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+	for txid, m := range marks {
+		if _, err := stmt.ExecContext(ctx, m.BlockHash, int64(m.BlockHeight), m.SubtreeIndex, m.Path, txid); err != nil { //nolint:gosec // block heights are far below the int64 range
+			return fmt.Errorf("write mined mark for %s: %w", txid, err)
+		}
+	}
+	return tx.Commit()
 }

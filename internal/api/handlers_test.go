@@ -21,7 +21,20 @@ import (
 type fakeRegStore struct {
 	addErr error
 	added  []struct{ txid, url, token string }
+	// mark/mined are what AddReturningMined reports after a successful Add,
+	// standing in for a record the block path has already stamped.
+	mark  store.MinedMark
+	mined bool
 }
+
+func (f *fakeRegStore) AddReturningMined(txid, url, token string) (store.MinedMark, bool, error) {
+	if err := f.Add(txid, url, token); err != nil {
+		return store.MinedMark{}, false, err
+	}
+	return f.mark, f.mined, nil
+}
+
+func (f *fakeRegStore) BatchMarkMined(map[string]store.MinedMark, time.Duration) error { return nil }
 
 func (f *fakeRegStore) Add(txid, url, token string) error {
 	if f.addErr != nil {
