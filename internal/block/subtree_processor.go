@@ -293,8 +293,15 @@ func ProcessBlockSubtree(
 					Path:         single.Encode(),
 				}
 			}
+			// Best-effort, like the TTL path below: failing the work item
+			// here would turn a store misconfiguration (e.g. no nsup-period)
+			// into a DLQ for every subtree before any STUMP is published. A
+			// txid left unmarked is served by the subscriber's own recovery
+			// (/reprocess), as before this feature; log at ERROR so it is
+			// visible in production.
 			if err := regStore.BatchMarkMined(marks, ttl); err != nil {
-				logger.Warn("failed to batch mark registrations mined (ensure Aerospike namespace has nsup-period configured)", "error", err)
+				logger.Error("failed to write mined marks; late /watch for these txids will not be served from the record (ensure Aerospike namespace has nsup-period configured)",
+					logfields.SubtreeHash(subtreeHash), logfields.BlockHash(blockHash), logfields.TxIDCount(len(marks)), "error", err)
 			}
 		} else {
 			registeredTxids := make([]string, 0, len(registrations))

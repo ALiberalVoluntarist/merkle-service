@@ -144,9 +144,6 @@ func TestHandleWatch_RecoveryDisabledPublishesNothing(t *testing.T) {
 	}
 }
 
-// TestHandleWatch_PublishFailureStillRegisters: the registration succeeded
-// before the publish, so a Kafka failure is reported in logs and metrics but
-// the caller still gets 200.
 // TestHandleWatch_PublishFailureIs503ButRegisters: the registration is kept,
 // but the caller is told to retry because nothing else will deliver the
 // recovery pair.

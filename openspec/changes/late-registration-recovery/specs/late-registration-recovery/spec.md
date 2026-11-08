@@ -13,9 +13,11 @@ When `/watch` stores a registration on a record that carries a mined mark and
 the registering URL only: a `STUMP` message with `blockHash`, `subtreeIndex`
 and the mark's single-tx STUMP bytes inline (`stumpInline`), and a
 `BLOCK_PROCESSED` message with `blockHash` and `expectedSubtreeIndices` equal
-to `[subtreeIndex]`. Both SHALL set `bypassDedup`. The registration SHALL
-succeed and `/watch` SHALL answer 200 regardless of the publish outcome; a
-publish failure SHALL be logged and counted.
+to `[subtreeIndex]`. Both SHALL set `bypassDedup` and carry `txidSetHash`.
+The registration SHALL be stored before publishing. If the publish fails,
+`/watch` SHALL answer 503 and count the failure — the registration stays
+stored, so an idempotent retry re-runs the recovery; otherwise it SHALL
+answer 200.
 
 #### Scenario: Mined txid registered late
 - **WHEN** /watch is called for a txid whose record has a mined mark

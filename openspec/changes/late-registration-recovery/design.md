@@ -134,3 +134,11 @@ live mark with a block that lost a reorg. On Postgres the mark is read under
 `SELECT ... FOR UPDATE` so a worker's mark write cannot slip between the mark
 read and the URL insert, and marks are written set-wise in chunks rather than
 one row per round trip.
+
+The mark write itself stays best-effort, like the TTL write it rides on:
+failing the work item on a mark-write error would turn a store
+misconfiguration (an Aerospike namespace without nsup-period, which rejects
+TTL writes) into a DLQ for every subtree before any STUMP is published. A txid
+left unmarked — including the tail of a partially written SQL chunk series —
+is served by the subscriber's own recovery, exactly as before this change;
+the failure is logged at ERROR.

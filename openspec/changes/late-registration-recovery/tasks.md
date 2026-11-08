@@ -29,7 +29,7 @@
 ## 4. API and wiring
 
 - [x] 4.1 `handleWatch` uses `AddReturningMined`; publishes the pair when a
-      mark is present and recovery is on; 200 regardless of publish outcome
+      mark is present and recovery is on; 503 when the pair cannot be queued
 - [x] 4.2 `Server.SetLateRegistrationDeps`; callback producer in
       `cmd/api-server` and `cmd/merkle-service`
 - [x] 4.3 `block.lateRegistrationRecovery` (default false, env
@@ -44,7 +44,7 @@
       finds a mid-processing registration; recovery off keeps the TTL-only
       path; reprocess does not re-read; worker publishes the pair
 - [x] 5.3 api: mined → pair published; unmined / disabled / no producer →
-      nothing; publish failure → 200
+      nothing; publish failure → 503
 - [x] 5.4 callback: inline preferred over ref; kafka: field round trip and
       omitempty; latereg: message shape; config: default and env override
 

@@ -302,9 +302,10 @@ const markChunk = 400
 // BatchMarkMined sets the post-mine TTL and the mined mark on each txid's row.
 // Rows are updated set-wise from a derived table, markChunk rows per
 // statement, so a subtree with many registrants costs a handful of round
-// trips rather than one per row. Each chunk is its own statement: a failure
-// leaves earlier chunks marked, which is harmless — the caller re-drives and
-// marks are idempotent.
+// trips rather than one per row. Each chunk is its own statement, so a
+// failure leaves earlier chunks marked and later ones not; the caller treats
+// the write as best-effort (see ProcessBlockSubtree), and a txid left
+// unmarked falls back to the subscriber's own recovery.
 func (s *registrationStore) BatchMarkMined(marks map[string]storepkg.MinedMark, ttl time.Duration) error {
 	if len(marks) == 0 {
 		return nil
