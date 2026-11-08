@@ -3,6 +3,7 @@ package block
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -28,6 +29,7 @@ type lateRegStore struct {
 	marked    map[string]store.MinedMark
 	markTTL   time.Duration
 	ttlCalls  int
+	failGetAt int // when > 0, the failGetAt-th BatchGet fails with errLateGet
 }
 
 func (r *lateRegStore) Add(string, string, string) error { return nil }
@@ -41,6 +43,9 @@ func (r *lateRegStore) BatchGet(txids []string) (map[string][]store.CallbackEntr
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.gets++
+	if r.failGetAt > 0 && r.gets == r.failGetAt {
+		return nil, errLateGet
+	}
 	out := make(map[string][]store.CallbackEntry, len(txids))
 	for _, txid := range txids {
 		entries := append([]store.CallbackEntry(nil), r.byTxID[txid]...)
@@ -246,9 +251,10 @@ func TestProcessBlockSubtree_RecoveryOffKeepsTTLOnlyPath(t *testing.T) {
 	}
 }
 
-// TestProcessBlockSubtree_ReprocessDoesNotReRead: a /reprocess is scoped to
-// one URL, so marks are still written but no other URL is served.
-func TestProcessBlockSubtree_ReprocessDoesNotReRead(t *testing.T) {
+// TestProcessBlockSubtree_ReprocessKeepsTTLOnlyPath: a /reprocess is a
+// one-URL re-emit, so it must neither overwrite the mark (it may be replaying
+// a block that lost a reorg) nor serve any other URL. The TTL is still set.
+func TestProcessBlockSubtree_ReprocessKeepsTTLOnlyPath(t *testing.T) {
 	f := newLateFixture(t)
 	regStore := &lateRegStore{
 		byTxID:    map[string][]store.CallbackEntry{f.txids[1]: {{URL: lateURLA}}},
@@ -256,11 +262,35 @@ func TestProcessBlockSubtree_ReprocessDoesNotReRead(t *testing.T) {
 	}
 
 	result := f.process(t, regStore, true, lateURLA)
-	if len(regStore.marked) != 1 {
-		t.Errorf("marked %d txids on reprocess, want 1", len(regStore.marked))
+	if len(regStore.marked) != 0 {
+		t.Errorf("reprocess wrote %d marks, want none", len(regStore.marked))
+	}
+	if regStore.ttlCalls != 1 {
+		t.Errorf("BatchUpdateTTL called %d times on reprocess, want 1", regStore.ttlCalls)
 	}
 	if regStore.gets != 1 || len(result.LateRegistrations) != 0 {
 		t.Errorf("reprocess must not re-read for other URLs (gets=%d, late=%+v)", regStore.gets, result.LateRegistrations)
+	}
+}
+
+// TestProcessBlockSubtree_ReReadFailureIsAnError: a registration that landed
+// mid-processing has already been told "not mined" by /watch, so a failed
+// re-read must fail the work item (re-driven) instead of acking silently.
+func TestProcessBlockSubtree_ReReadFailureIsAnError(t *testing.T) {
+	f := newLateFixture(t)
+	regStore := &lateRegStore{
+		byTxID:    map[string][]store.CallbackEntry{f.txids[1]: {{URL: lateURLA}}},
+		failGetAt: 2,
+	}
+	_, err := ProcessBlockSubtree(
+		context.Background(),
+		f.subtreeHash, 42, "blk-late", 7, f.server.URL,
+		datahub.NewClient(5, 0, testLogger()),
+		f.subtrees, regStore, nil, nil,
+		1800, true, "", "", nil, testLogger(),
+	)
+	if !errors.Is(err, errLateGet) {
+		t.Fatalf("ProcessBlockSubtree error = %v, want the re-read failure", err)
 	}
 }
 
@@ -339,4 +369,7 @@ type lateMockError string
 
 func (e lateMockError) Error() string { return string(e) }
 
-var errMockLatePublish = lateMockError("kafka unavailable")
+var (
+	errMockLatePublish = lateMockError("kafka unavailable")
+	errLateGet         = lateMockError("registration store unavailable")
+)

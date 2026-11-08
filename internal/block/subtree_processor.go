@@ -89,7 +89,8 @@ type LateRegistration struct {
 // that txid — in the same batched write as the TTL, and re-reads the marked
 // txids once so registrations that landed during processing are returned as
 // LateRegistrations. This is late registration recovery; see
-// BlockConfig.LateRegistrationRecovery.
+// BlockConfig.LateRegistrationRecovery. Ignored on a /reprocess (filterURL
+// set): a one-URL re-emit must not overwrite a live mark.
 func ProcessBlockSubtree(
 	ctx context.Context,
 	subtreeHash string,
@@ -271,6 +272,10 @@ func ProcessBlockSubtree(
 	// was processed can be served from the record instead of reprocessing the
 	// block. Building the single-tx STUMP reuses the tree above: one Build per
 	// registered txid, each proportional to the tree height.
+	// A /reprocess is a one-URL re-emit, not a statement of where the txid was
+	// mined: it must not overwrite a live mark (e.g. with a block that lost a
+	// reorg). Reprocess keeps the pre-existing TTL-only path.
+	markMined = markMined && filterURL == ""
 	var marks map[string]store.MinedMark
 	if postMineTTLSec > 0 {
 		ttl := time.Duration(postMineTTLSec) * time.Second
@@ -333,20 +338,23 @@ func ProcessBlockSubtree(
 		}
 		current, err := batchGetWithSem(ctx, markedTxids, regStore, batchSem)
 		if err != nil {
-			logger.Warn("failed to re-read registrations after mined mark; a registration that landed during processing is left to the caller's recovery",
-				logfields.SubtreeHash(subtreeHash), logfields.BlockHash(blockHash), "error", err)
-		} else {
-			for txid, entries := range current {
-				known := make(map[string]struct{}, len(registrationsByTxID[txid]))
-				for _, u := range registrationsByTxID[txid] {
-					known[u] = struct{}{}
+			// A registration that committed before the mark was written has
+			// already been told "not mined" by /watch; this re-read is its
+			// only route to a callback. Fail the work item so it is
+			// re-driven — nothing has been published on this attempt yet,
+			// and marks and TTLs are idempotent.
+			return nil, fmt.Errorf("re-reading registrations after mined mark for subtree %s in block %s: %w", subtreeHash, blockHash, err)
+		}
+		for txid, entries := range current {
+			known := make(map[string]struct{}, len(registrationsByTxID[txid]))
+			for _, u := range registrationsByTxID[txid] {
+				known[u] = struct{}{}
+			}
+			for _, e := range entries {
+				if _, ok := known[e.URL]; ok {
+					continue
 				}
-				for _, e := range entries {
-					if _, ok := known[e.URL]; ok {
-						continue
-					}
-					late = append(late, LateRegistration{TxID: txid, URL: e.URL, Token: e.Token, Mark: marks[txid]})
-				}
+				late = append(late, LateRegistration{TxID: txid, URL: e.URL, Token: e.Token, Mark: marks[txid]})
 			}
 		}
 	}
