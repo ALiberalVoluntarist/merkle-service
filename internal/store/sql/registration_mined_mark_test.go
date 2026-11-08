@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -89,5 +90,56 @@ func TestRegistrationStore_MinedMark_ReAddKeepsTTL(t *testing.T) {
 	}
 	if before == "" || before != after {
 		t.Errorf("expires_at changed by a late Add: %q -> %q", before, after)
+	}
+}
+
+// TestRegistrationStore_BatchMarkMined_ManyRowsAcrossChunks: a registrant set
+// larger than one statement's chunk is marked completely, with the TTL, and
+// unknown txids create no rows.
+func TestRegistrationStore_BatchMarkMined_ManyRowsAcrossChunks(t *testing.T) {
+	db, d := newTestDB(t)
+	s := newRegistrationStore(db, d, 0)
+	ctx := context.Background()
+
+	const n = markChunk*2 + markChunk/2
+	marks := make(map[string]storepkg.MinedMark, n+1)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	insertQ := fmt.Sprintf("INSERT INTO registrations (txid) VALUES (%s)", d.placeholder(1)) //nolint:gosec // test-only, internal placeholder
+	for i := range n {
+		txid := fmt.Sprintf("tx%05d", i)
+		if _, execErr := tx.ExecContext(ctx, insertQ, txid); execErr != nil {
+			t.Fatalf("insert %s: %v", txid, execErr)
+		}
+		marks[txid] = storepkg.MinedMark{BlockHash: "blk", BlockHeight: 42, SubtreeIndex: i % 7, Path: []byte{byte(i), byte(i >> 8)}}
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		t.Fatalf("commit: %v", commitErr)
+	}
+	marks["unknown"] = storepkg.MinedMark{BlockHash: "blk", Path: []byte{9}}
+
+	if markErr := s.BatchMarkMined(marks, 30*time.Minute); markErr != nil {
+		t.Fatalf("BatchMarkMined: %v", markErr)
+	}
+
+	var marked, withTTL, total int
+	if qErr := db.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(expires_at), COUNT(mined_block_hash) FROM registrations").Scan(&total, &withTTL, &marked); qErr != nil {
+		t.Fatalf("count: %v", qErr)
+	}
+	if total != n || withTTL != n || marked != n {
+		t.Errorf("rows=%d withTTL=%d marked=%d, want %d each (no row for the unknown txid)", total, withTTL, marked, n)
+	}
+	for _, i := range []int{0, markChunk - 1, markChunk, n - 1} {
+		txid := fmt.Sprintf("tx%05d", i)
+		got, mined, addErr := s.AddReturningMined(txid, "http://cb", "tok")
+		if addErr != nil || !mined {
+			t.Fatalf("AddReturningMined(%s): mined=%v err=%v", txid, mined, addErr)
+		}
+		want := marks[txid]
+		if got.SubtreeIndex != want.SubtreeIndex || !bytes.Equal(got.Path, want.Path) || got.BlockHeight != 42 {
+			t.Errorf("%s: mark = %+v, want %+v", txid, got, want)
+		}
 	}
 }

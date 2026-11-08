@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -292,36 +293,62 @@ func (s *registrationStore) BatchUpdateTTL(txids []string, ttl time.Duration) er
 	return nil
 }
 
-// BatchMarkMined sets the post-mine TTL and the mined mark on each txid's row
-// in one transaction. The marks are per registered txid (a small set), so a
-// row-by-row prepared UPDATE is sufficient.
+// markChunk bounds one BatchMarkMined statement. The derived table is a
+// compound SELECT, which SQLite caps at 500 terms (SQLITE_MAX_COMPOUND_SELECT);
+// five parameters per row also stays far below both drivers' bound-parameter
+// limits.
+const markChunk = 400
+
+// BatchMarkMined sets the post-mine TTL and the mined mark on each txid's row.
+// Rows are updated set-wise from a derived table, markChunk rows per
+// statement, so a subtree with many registrants costs a handful of round
+// trips rather than one per row. Each chunk is its own statement: a failure
+// leaves earlier chunks marked, which is harmless — the caller re-drives and
+// marks are idempotent.
 func (s *registrationStore) BatchMarkMined(marks map[string]storepkg.MinedMark, ttl time.Duration) error {
 	if len(marks) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	txids := make([]string, 0, len(marks))
+	for txid := range marks {
+		txids = append(txids, txid)
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	q := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
-		"UPDATE registrations SET expires_at = %s, mined_block_hash = %s, mined_block_height = %s, "+
-			"mined_subtree_index = %s, mined_path = %s WHERE txid = %s",
-		s.d.intervalSeconds(int(ttl.Seconds())),
-		s.d.placeholder(1), s.d.placeholder(2), s.d.placeholder(3), s.d.placeholder(4), s.d.placeholder(5),
-	)
-	stmt, err := tx.PrepareContext(ctx, q)
-	if err != nil {
-		return fmt.Errorf("prepare mined mark update: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
-	for txid, m := range marks {
-		if _, err := stmt.ExecContext(ctx, m.BlockHash, int64(m.BlockHeight), m.SubtreeIndex, m.Path, txid); err != nil { //nolint:gosec // block heights are far below the int64 range
-			return fmt.Errorf("write mined mark for %s: %w", txid, err)
+	sort.Strings(txids)
+	for start := 0; start < len(txids); start += markChunk {
+		end := min(start+markChunk, len(txids))
+		if err := s.markChunk(txids[start:end], marks, ttl); err != nil {
+			return err
 		}
 	}
-	return tx.Commit()
+	return nil
+}
+
+// markChunk runs one UPDATE ... FROM (SELECT ... UNION ALL SELECT ...) for the
+// given txids. Column names come from the first SELECT; every row carries the
+// Postgres casts so the derived table's types never depend on inference from
+// an untyped parameter.
+func (s *registrationStore) markChunk(txids []string, marks map[string]storepkg.MinedMark, ttl time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var rows strings.Builder
+	args := make([]any, 0, len(txids)*5)
+	for i, txid := range txids {
+		m := marks[txid]
+		n := i * 5
+		if i > 0 {
+			rows.WriteString(" UNION ALL ")
+		}
+		fmt.Fprintf(&rows, "SELECT %s AS txid, %s AS block_hash, %s AS block_height, %s AS subtree_index, %s AS path",
+			s.d.typed(n+1, "text"), s.d.typed(n+2, "text"), s.d.typed(n+3, "bigint"), s.d.typed(n+4, "integer"), s.d.typed(n+5, "bytea"))
+		args = append(args, txid, m.BlockHash, int64(m.BlockHeight), m.SubtreeIndex, m.Path) //nolint:gosec // block heights are far below the int64 range
+	}
+	q := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
+		"UPDATE registrations AS r SET expires_at = %s, mined_block_hash = v.block_hash, mined_block_height = v.block_height, "+
+			"mined_subtree_index = v.subtree_index, mined_path = v.path FROM (%s) AS v WHERE r.txid = v.txid",
+		s.d.intervalSeconds(int(ttl.Seconds())), rows.String(),
+	)
+	if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
+		return fmt.Errorf("write mined marks (%d rows): %w", len(txids), err)
+	}
+	return nil
 }
