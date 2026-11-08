@@ -95,11 +95,17 @@ type CallbackTopicMessage struct {
 	// the scope) and unset for BLOCK_PROCESSED (block-scoped). Unknown to
 	// the receiver — it's a producer-side hint and is not part of the
 	// arcade CallbackMessage contract.
-	SubtreeHash  string    `json:"subtreeHash,omitempty"`
-	SubtreeIndex int       `json:"subtreeIndex,omitempty"`
-	StumpRef     string    `json:"stumpRef,omitempty"`
-	RetryCount   int       `json:"retryCount,omitempty"`
-	NextRetryAt  time.Time `json:"nextRetryAt,omitempty"`
+	SubtreeHash  string `json:"subtreeHash,omitempty"`
+	SubtreeIndex int    `json:"subtreeIndex,omitempty"`
+	StumpRef     string `json:"stumpRef,omitempty"`
+	// StumpInline carries a small STUMP's bytes directly instead of a StumpRef
+	// claim check. Set by late registration recovery, where the api-server has
+	// no blob store and the single-tx STUMP is under a kilobyte. Delivery uses
+	// it when non-empty and falls back to StumpRef otherwise. Additive and
+	// omitempty: older consumers ignore it.
+	StumpInline []byte    `json:"stumpInline,omitempty"`
+	RetryCount  int       `json:"retryCount,omitempty"`
+	NextRetryAt time.Time `json:"nextRetryAt,omitempty"`
 
 	// BypassDedup marks a callback that must be delivered even if the
 	// delivery-side dedup set already holds its key — set only on

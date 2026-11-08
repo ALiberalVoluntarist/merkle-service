@@ -1066,7 +1066,17 @@ func (d *DeliveryService) deliverCallback(ctx context.Context, msg *kafka.Callba
 	// hex encode, and JSON marshal once per subtree instead of once per
 	// subscriber.
 	var body []byte
-	if msg.Type == kafka.CallbackStump && msg.StumpRef != "" {
+	if msg.Type == kafka.CallbackStump && len(msg.StumpInline) > 0 {
+		// Inline STUMP (late registration recovery): the bytes travel in the
+		// message, so there is no blob to fetch and nothing to memoize — the
+		// payload is specific to one registration and under a kilobyte.
+		payload.Stump = hex.EncodeToString(msg.StumpInline)
+		var err error
+		body, err = json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("failed to marshal callback payload: %w", err)
+		}
+	} else if msg.Type == kafka.CallbackStump && msg.StumpRef != "" {
 		if d.stumpStore == nil {
 			return errPermanentDelivery(fmt.Errorf("stump store not configured for STUMP delivery"))
 		}
