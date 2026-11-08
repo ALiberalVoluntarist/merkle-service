@@ -44,9 +44,12 @@ func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
 // HTTP 429. expires_at is never touched here: INSERT ... ON CONFLICT DO
 // NOTHING leaves the post-mine TTL of an existing row alone.
 //
-// Concurrency: on Postgres we acquire a SELECT ... FOR UPDATE on the parent
-// `registrations` row before counting and inserting, so two concurrent Add
-// calls for the same txid can't both observe count == max-1 and both succeed.
+// Concurrency: on Postgres readMinedMark takes a SELECT ... FOR UPDATE on the
+// parent `registrations` row, held to commit, so two concurrent Add calls for
+// the same txid can't both observe count == max-1 and both succeed, and a
+// subtree worker's mined-mark write cannot slip between the mark read and the
+// URL insert (it either waits for this commit, so its post-mark re-read sees
+// the URL, or committed first, so the mark read sees it).
 // On SQLite the database serializes writers globally (BEGIN IMMEDIATE in the
 // driver), so the count-then-insert pair is already atomic without an
 // explicit lock.
@@ -73,15 +76,9 @@ func (s *registrationStore) AddReturningMined(txid, callbackURL, callbackToken s
 	}
 
 	if s.maxCallbacksPerTxID > 0 {
-		// Lock the parent row (Postgres) so the count + insert below race
-		// safely against concurrent registrations for the same txid.
-		if isPostgres(s.d) {
-			lockQ := fmt.Sprintf("SELECT 1 FROM registrations WHERE txid = %s FOR UPDATE", s.d.placeholder(1)) //nolint:gosec // placeholder from internal function
-			var dummy int
-			if err := tx.QueryRowContext(ctx, lockQ, txid).Scan(&dummy); err != nil {
-				return storepkg.MinedMark{}, false, fmt.Errorf("lock registration: %w", err)
-			}
-		}
+		// The parent row is already locked on Postgres (readMinedMark above),
+		// so the count + insert below race safely against concurrent
+		// registrations for the same txid.
 
 		// Idempotency probe: if the URL is already registered, re-adding is
 		// a no-op for the count check (regardless of the cap). The token is
@@ -135,9 +132,16 @@ func (s *registrationStore) AddReturningMined(txid, callbackURL, callbackToken s
 // readMinedMark reads the mined mark columns of a registrations row inside
 // the caller's transaction. mined is false when the row has no mark.
 func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid string) (storepkg.MinedMark, bool, error) {
+	// Postgres: lock the row for the rest of the transaction (see the
+	// concurrency note on AddReturningMined). SQLite serializes writers
+	// globally, so no lock is needed there.
+	lock := ""
+	if isPostgres(s.d) {
+		lock = " FOR UPDATE"
+	}
 	q := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
-		"SELECT mined_block_hash, mined_block_height, mined_subtree_index, mined_path FROM registrations WHERE txid = %s",
-		s.d.placeholder(1),
+		"SELECT mined_block_hash, mined_block_height, mined_subtree_index, mined_path FROM registrations WHERE txid = %s%s",
+		s.d.placeholder(1), lock,
 	)
 	var (
 		blockHash sql.NullString
