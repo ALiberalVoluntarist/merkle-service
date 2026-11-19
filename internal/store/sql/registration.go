@@ -30,17 +30,18 @@ func newRegistrationStore(db *sql.DB, d *dialect, maxCallbacksPerTxID int) *regi
 }
 
 // Add registers callbackURL + callbackToken for txid. It is
-// AddReturningMined with the mined mark discarded.
+// AddServingLate without a serve callback.
 func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
-	_, _, err := s.AddReturningMined(txid, callbackURL, callbackToken)
+	_, err := s.AddServingLate(txid, callbackURL, callbackToken, nil)
 	return err
 }
 
-// AddReturningMined registers callbackURL + callbackToken for txid and
-// returns the row's mined mark (see BatchMarkMined) when one is set, so a
-// registration arriving after its block was processed can be served from it.
-// Re-adding an already-known URL refreshes the token (set semantics on URL,
-// idempotent on the row). When maxCallbacksPerTxID > 0, exceeding the cap
+// AddServingLate registers callbackURL + callbackToken for txid. When the row
+// carries a mined mark (see BatchMarkMined) and this call adds the URL, it is
+// a late registration: serveLate runs before the URL insert, inside the
+// transaction, and a failure rolls everything back. Re-adding an
+// already-known URL refreshes the token (set semantics on URL, idempotent on
+// the row), is not late, and drops the mark (see the interface). When maxCallbacksPerTxID > 0, exceeding the cap
 // returns store.ErrMaxCallbacksPerTxIDExceeded — the API layer maps this to
 // HTTP 429. expires_at is never touched here: INSERT ... ON CONFLICT DO
 // NOTHING leaves the post-mine TTL of an existing row alone.
@@ -54,12 +55,12 @@ func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
 // On SQLite the database serializes writers globally (BEGIN IMMEDIATE in the
 // driver), so the count-then-insert pair is already atomic without an
 // explicit lock.
-func (s *registrationStore) AddReturningMined(txid, callbackURL, callbackToken string) (storepkg.MinedMark, bool, error) {
+func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken string, serveLate func(storepkg.MinedMark) error) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return storepkg.MinedMark{}, false, err
+		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -68,15 +69,18 @@ func (s *registrationStore) AddReturningMined(txid, callbackURL, callbackToken s
 		s.d.placeholder(1), s.d.onConflictDoNothing,
 	)
 	if _, err := tx.ExecContext(ctx, insertReg, txid); err != nil {
-		return storepkg.MinedMark{}, false, fmt.Errorf("insert registration: %w", err)
+		return false, fmt.Errorf("insert registration: %w", err)
 	}
 
 	mark, mined, markErr := s.readMinedMark(ctx, tx, txid)
 	if markErr != nil {
-		return storepkg.MinedMark{}, false, markErr
+		return false, markErr
 	}
 
-	if s.maxCallbacksPerTxID > 0 {
+	// The probe runs when the cap needs it or when the row is mined: a URL
+	// that is already registered is not a late registration,
+	// e.g. a subscriber watching its tx again after a reorg.
+	if s.maxCallbacksPerTxID > 0 || mined {
 		// The parent row is already locked on Postgres (readMinedMark above),
 		// so the count + insert below race safely against concurrent
 		// registrations for the same txid.
@@ -98,22 +102,36 @@ func (s *registrationStore) AddReturningMined(txid, callbackURL, callbackToken s
 				s.d.placeholder(1), s.d.placeholder(2), s.d.placeholder(3),
 			)
 			if _, updateErr := tx.ExecContext(ctx, updateTokenQ, callbackToken, txid, callbackURL); updateErr != nil {
-				return storepkg.MinedMark{}, false, fmt.Errorf("refresh callback token: %w", updateErr)
+				return false, fmt.Errorf("refresh callback token: %w", updateErr)
 			}
-			return mark, mined, tx.Commit()
+			if mined {
+				// A URL already on a mined row watching again is following its
+				// tx after a reorg, so the mark may name an orphaned block.
+				// Drop it; the next mine stamps a fresh one.
+				clearQ := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
+					"UPDATE registrations SET mined_block_hash = NULL, mined_block_height = NULL, mined_subtree_index = NULL, mined_path = NULL WHERE txid = %s",
+					s.d.placeholder(1),
+				)
+				if _, clearErr := tx.ExecContext(ctx, clearQ, txid); clearErr != nil {
+					return false, fmt.Errorf("clear mined mark: %w", clearErr)
+				}
+			}
+			return false, tx.Commit()
 		case sql.ErrNoRows:
 			// fall through to count + insert
 		default:
-			return storepkg.MinedMark{}, false, fmt.Errorf("probe registration url: %w", err)
+			return false, fmt.Errorf("probe registration url: %w", err)
 		}
+	}
 
+	if s.maxCallbacksPerTxID > 0 {
 		countQ := fmt.Sprintf("SELECT COUNT(*) FROM registration_urls WHERE txid = %s", s.d.placeholder(1)) //nolint:gosec // placeholder from internal function
 		var count int
 		if err := tx.QueryRowContext(ctx, countQ, txid).Scan(&count); err != nil {
-			return storepkg.MinedMark{}, false, fmt.Errorf("count registration urls: %w", err)
+			return false, fmt.Errorf("count registration urls: %w", err)
 		}
 		if count >= s.maxCallbacksPerTxID {
-			return storepkg.MinedMark{}, false, storepkg.ErrMaxCallbacksPerTxIDExceeded
+			return false, storepkg.ErrMaxCallbacksPerTxIDExceeded
 		}
 	}
 
@@ -124,17 +142,32 @@ func (s *registrationStore) AddReturningMined(txid, callbackURL, callbackToken s
 			"ON CONFLICT (txid, callback_url) DO UPDATE SET callback_token = EXCLUDED.callback_token",
 		s.d.placeholder(1), s.d.placeholder(2), s.d.placeholder(3),
 	)
-	if _, err := tx.ExecContext(ctx, insertURL, txid, callbackURL, callbackToken); err != nil {
-		return storepkg.MinedMark{}, false, fmt.Errorf("insert registration url: %w", err)
+	// Here the URL is new to the row, so a mark makes this a late
+	// registration. Serve it before the insert: a failure rolls back and the
+	// client's retry is late again.
+	// ponytail: serveLate (a Kafka publish) runs under the parent-row lock on
+	// Postgres, so a slow publish delays other /watch calls and the mark write
+	// for this one txid; commit, publish, then insert in a second transaction
+	// if that ever shows up.
+	if mined && serveLate != nil {
+		if err := serveLate(mark); err != nil {
+			return false, err
+		}
 	}
-	return mark, mined, tx.Commit()
+	if _, err := tx.ExecContext(ctx, insertURL, txid, callbackURL, callbackToken); err != nil {
+		return false, fmt.Errorf("insert registration url: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return mined, nil
 }
 
 // readMinedMark reads the mined mark columns of a registrations row inside
 // the caller's transaction. mined is false when the row has no mark.
 func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid string) (storepkg.MinedMark, bool, error) {
 	// Postgres: lock the row for the rest of the transaction (see the
-	// concurrency note on AddReturningMined). SQLite serializes writers
+	// concurrency note on AddServingLate). SQLite serializes writers
 	// globally, so no lock is needed there.
 	lock := ""
 	if isPostgres(s.d) {

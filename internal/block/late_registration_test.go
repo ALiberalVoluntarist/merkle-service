@@ -33,8 +33,8 @@ type lateRegStore struct {
 }
 
 func (r *lateRegStore) Add(string, string, string) error { return nil }
-func (r *lateRegStore) AddReturningMined(string, string, string) (store.MinedMark, bool, error) {
-	return store.MinedMark{}, false, nil
+func (r *lateRegStore) AddServingLate(string, string, string, func(store.MinedMark) error) (bool, error) {
+	return false, nil
 }
 
 func (r *lateRegStore) Get(txid string) ([]store.CallbackEntry, error) { return r.byTxID[txid], nil }

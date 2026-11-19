@@ -144,10 +144,10 @@ func TestHandleWatch_RecoveryDisabledPublishesNothing(t *testing.T) {
 	}
 }
 
-// TestHandleWatch_PublishFailureIs503ButRegisters: the registration is kept,
-// but the caller is told to retry because nothing else will deliver the
-// recovery pair.
-func TestHandleWatch_PublishFailureIs503ButRegisters(t *testing.T) {
+// TestHandleWatch_PublishFailureIs503AndStoresNothing: the caller is told to
+// retry and nothing is stored, so the retry is a late registration again (an
+// already-registered URL is not served from the mark).
+func TestHandleWatch_PublishFailureIs503AndStoresNothing(t *testing.T) {
 	pub := &capturingPublisher{err: errors.New("kafka unavailable")}
 	rs := &fakeRegStore{mark: lateMark, mined: true}
 	router := newLateRegRouter(rs, pub, true)
@@ -156,7 +156,7 @@ func TestHandleWatch_PublishFailureIs503ButRegisters(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 on publish failure, got %d", w.Code)
 	}
-	if len(rs.added) != 1 {
-		t.Errorf("registration not stored: %+v", rs.added)
+	if len(rs.added) != 0 {
+		t.Errorf("registration stored despite the failed publish: %+v", rs.added)
 	}
 }

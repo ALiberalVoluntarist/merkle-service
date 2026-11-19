@@ -60,8 +60,8 @@ type reprocessRegStore struct {
 }
 
 func (r *reprocessRegStore) Add(string, string, string) error { return nil }
-func (r *reprocessRegStore) AddReturningMined(string, string, string) (store.MinedMark, bool, error) {
-	return store.MinedMark{}, false, nil
+func (r *reprocessRegStore) AddServingLate(string, string, string, func(store.MinedMark) error) (bool, error) {
+	return false, nil
 }
 
 func (r *reprocessRegStore) BatchMarkMined(map[string]store.MinedMark, time.Duration) error {

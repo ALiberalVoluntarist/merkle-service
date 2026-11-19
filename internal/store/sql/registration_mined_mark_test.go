@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -11,15 +12,15 @@ import (
 )
 
 // TestRegistrationStore_MinedMarkRoundTrip: BatchMarkMined stamps the row and
-// sets expires_at; a later AddReturningMined for another URL returns the mark
+// sets expires_at; a later AddServingLate for another URL is served the mark
 // and keeps both registrations.
 func TestRegistrationStore_MinedMarkRoundTrip(t *testing.T) {
 	db, d := newTestDB(t)
 	s := newRegistrationStore(db, d, 0)
 
-	_, freshMined, freshErr := s.AddReturningMined("tx1", "http://cb1", "tok1")
+	freshMined, freshErr := s.AddServingLate("tx1", "http://cb1", "tok1", nil)
 	if freshErr != nil {
-		t.Fatalf("AddReturningMined: %v", freshErr)
+		t.Fatalf("AddServingLate: %v", freshErr)
 	}
 	if freshMined {
 		t.Fatal("fresh registration reported mined")
@@ -30,9 +31,10 @@ func TestRegistrationStore_MinedMarkRoundTrip(t *testing.T) {
 		t.Fatalf("BatchMarkMined: %v", markErr)
 	}
 
-	got, mined, err := s.AddReturningMined("tx1", "http://cb2", "tok2")
+	var got storepkg.MinedMark
+	mined, err := s.AddServingLate("tx1", "http://cb2", "tok2", func(m storepkg.MinedMark) error { got = m; return nil })
 	if err != nil {
-		t.Fatalf("AddReturningMined after mark: %v", err)
+		t.Fatalf("AddServingLate after mark: %v", err)
 	}
 	if !mined {
 		t.Fatal("expected mined=true after BatchMarkMined")
@@ -93,6 +95,82 @@ func TestRegistrationStore_MinedMark_ReAddKeepsTTL(t *testing.T) {
 	}
 }
 
+// lateTxID is the txid the late-registration tests below register.
+const lateTxID = "tx-late"
+
+// TestRegistrationStore_MinedMark_SameURLAgainIsNotLate: a new URL on a marked
+// row is late; a URL already on the row watching again (a subscriber following
+// its tx after a reorg) is not, and drops the mark, which may name an orphaned
+// block — so a later new URL is not served from it. With and without the cap.
+func TestRegistrationStore_MinedMark_SameURLAgainIsNotLate(t *testing.T) {
+	for _, maxCallbacks := range []int{0, 5} {
+		t.Run(fmt.Sprintf("cap=%d", maxCallbacks), func(t *testing.T) {
+			db, d := newTestDB(t)
+			s := newRegistrationStore(db, d, maxCallbacks)
+			if err := s.Add(lateTxID, "http://cb1", "tok1"); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+			if err := s.BatchMarkMined(map[string]storepkg.MinedMark{lateTxID: {BlockHash: "orphan", Path: []byte{9}}}, time.Hour); err != nil {
+				t.Fatalf("BatchMarkMined: %v", err)
+			}
+			if mined, err := s.AddServingLate(lateTxID, "http://cb2", "", nil); err != nil || !mined {
+				t.Fatalf("new URL = mined %v, err %v; want true, nil", mined, err)
+			}
+			if mined, err := s.AddServingLate(lateTxID, "http://cb1", "tok1b", nil); err != nil || mined {
+				t.Fatalf("same URL again = mined %v, err %v; want false, nil", mined, err)
+			}
+			entries, err := s.Get(lateTxID)
+			if err != nil || len(entries) != 2 {
+				t.Fatalf("Get = %+v, %v; want both URLs", entries, err)
+			}
+			for _, e := range entries {
+				if e.URL == "http://cb1" && e.Token != "tok1b" {
+					t.Errorf("token not refreshed: %+v", e)
+				}
+			}
+			if mined, err := s.AddServingLate(lateTxID, "http://cb3", "", nil); err != nil || mined {
+				t.Fatalf("new URL after the re-watch = mined %v, err %v; want false (mark dropped), nil", mined, err)
+			}
+		})
+	}
+}
+
+// TestRegistrationStore_FailedServeStoresNothing: when serving a late
+// registration fails (the API's publish), nothing is written — the URL, the
+// mark and expires_at are as before — so the retry is served as late again.
+func TestRegistrationStore_FailedServeStoresNothing(t *testing.T) {
+	db, d := newTestDB(t)
+	s := newRegistrationStore(db, d, 0)
+	if err := s.Add(lateTxID, "http://cb1", ""); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := s.BatchMarkMined(map[string]storepkg.MinedMark{lateTxID: {BlockHash: "blk", Path: []byte{9}}}, time.Hour); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	var before string
+	if err := db.QueryRowContext(context.Background(), "SELECT expires_at FROM registrations WHERE txid = '"+lateTxID+"'").Scan(&before); err != nil {
+		t.Fatalf("read expires_at: %v", err)
+	}
+	errPublish := errors.New("kafka unavailable")
+	if _, err := s.AddServingLate(lateTxID, "http://late", "", func(storepkg.MinedMark) error { return errPublish }); !errors.Is(err, errPublish) {
+		t.Fatalf("failed serve: err %v; want the serve error", err)
+	}
+	if entries, err := s.Get(lateTxID); err != nil || len(entries) != 1 || entries[0].URL != "http://cb1" {
+		t.Fatalf("Get after a failed serve = %+v, %v; want only http://cb1", entries, err)
+	}
+	served := 0
+	if late, err := s.AddServingLate(lateTxID, "http://late", "", func(storepkg.MinedMark) error { served++; return nil }); err != nil || !late || served != 1 {
+		t.Fatalf("retry = late %v, served %d, err %v; want true, 1, nil", late, served, err)
+	}
+	var after string
+	if err := db.QueryRowContext(context.Background(), "SELECT expires_at FROM registrations WHERE txid = '"+lateTxID+"'").Scan(&after); err != nil {
+		t.Fatalf("re-read expires_at: %v", err)
+	}
+	if before != after {
+		t.Errorf("expires_at changed: %q -> %q", before, after)
+	}
+}
+
 // TestRegistrationStore_BatchMarkMined_ManyRowsAcrossChunks: a registrant set
 // larger than one statement's chunk is marked completely, with the TTL, and
 // unknown txids create no rows.
@@ -133,9 +211,10 @@ func TestRegistrationStore_BatchMarkMined_ManyRowsAcrossChunks(t *testing.T) {
 	}
 	for _, i := range []int{0, markChunk - 1, markChunk, n - 1} {
 		txid := fmt.Sprintf("tx%05d", i)
-		got, mined, addErr := s.AddReturningMined(txid, "http://cb", "tok")
+		var got storepkg.MinedMark
+		mined, addErr := s.AddServingLate(txid, "http://cb", "tok", func(m storepkg.MinedMark) error { got = m; return nil })
 		if addErr != nil || !mined {
-			t.Fatalf("AddReturningMined(%s): mined=%v err=%v", txid, mined, addErr)
+			t.Fatalf("AddServingLate(%s): mined=%v err=%v", txid, mined, addErr)
 		}
 		want := marks[txid]
 		if got.SubtreeIndex != want.SubtreeIndex || !bytes.Equal(got.Path, want.Path) || got.BlockHeight != 42 {

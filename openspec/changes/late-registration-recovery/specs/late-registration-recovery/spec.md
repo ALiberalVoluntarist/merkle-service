@@ -8,22 +8,36 @@ Traces to requirements.md "arcade receives callback with STUMP in block".
 ## ADDED Requirements
 
 ### Requirement: Serve late registrations from the mined mark
-When `/watch` stores a registration on a record that carries a mined mark and
-`block.lateRegistrationRecovery` is enabled, the api-server SHALL publish to
+When `/watch` adds a URL that the record does not yet hold, the record carries
+a mined mark, and `block.lateRegistrationRecovery` is enabled, the api-server SHALL publish to
 the registering URL only: a `STUMP` message with `blockHash`, `subtreeIndex`
 and the mark's single-tx STUMP bytes inline (`stumpInline`), and a
 `BLOCK_PROCESSED` message with `blockHash` and `expectedSubtreeIndices` equal
 to `[subtreeIndex]`. Both SHALL set `bypassDedup` and carry `txidSetHash`.
-The registration SHALL be stored before publishing. If the publish fails,
-`/watch` SHALL answer 503 and count the failure — the registration stays
-stored, so an idempotent retry re-runs the recovery; otherwise it SHALL
-answer 200.
+The api-server SHALL publish before the registration is stored. If the
+publish fails, nothing SHALL be stored and `/watch` SHALL answer 503 and count
+the failure, so a retry is a late registration again and re-runs the
+recovery. If the publish succeeds but storing fails, `/watch` SHALL answer
+500; the retry publishes the pair again (a duplicate the subscriber handles
+idempotently). `/watch` SHALL answer 200 only once the registration is
+stored.
 
 #### Scenario: Mined txid registered late
 - **WHEN** /watch is called for a txid whose record has a mined mark
 - **THEN** the response is 200 and the registering URL receives one STUMP
   containing exactly that txid as a txid leaf and one BLOCK_PROCESSED for the
   block, delivered even if the URL already received callbacks for that block
+
+#### Scenario: Same URL watches again
+- **WHEN** /watch is called by a URL the record already holds, after the
+  txid's block was processed (e.g. a subscriber re-watching an orphaned
+  block's txs)
+- **THEN** the token is refreshed, nothing is published, and the record's
+  mined mark is dropped (it may name an orphaned block), so a later new URL is
+  not served from it; the next mine stamps a fresh mark
+- **AND** on Aerospike the record is re-armed as by any re-registration
+  (namespace default TTL), so a re-mine after the post-mine TTL is still seen;
+  the SQL backend leaves `expires_at` as it is
 
 #### Scenario: Not yet mined
 - **WHEN** /watch is called for a txid whose record has no mined mark
@@ -36,8 +50,9 @@ answer 200.
 
 #### Scenario: Publish failure
 - **WHEN** the callback-topic publish fails
-- **THEN** /watch answers 503 with the registration stored, so a retrying
-  client re-submits and the recovery runs again; the failure is counted as
+- **THEN** nothing is stored and /watch answers 503, so a retrying client
+  re-submits as a late registration and the recovery runs again; the failure
+  is counted as
   `merkle_late_registration_total{outcome="publish_failed"}`
 
 ### Requirement: Recovery callbacks carry their own dedup identity
@@ -50,10 +65,12 @@ equal those of the subtree's regular callbacks to the same URL.
 - **THEN** the regular STUMP is still delivered
 
 ### Requirement: Late /watch keeps the post-mine TTL
-`Add` on an existing registration record SHALL NOT change the record's TTL.
+`Add` of a new URL on a record that carries a mined mark SHALL NOT change the
+record's TTL. Every other `Add` keeps its existing TTL behavior.
 
 #### Scenario: Add after mining
-- **WHEN** a record carries a post-mine TTL and /watch adds a URL to it
+- **WHEN** a record carries a mined mark and a post-mine TTL and /watch adds a
+  new URL to it
 - **THEN** the record's remaining TTL is unchanged
 
 ### Requirement: Inline STUMP delivery

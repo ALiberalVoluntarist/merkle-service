@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -24,7 +25,7 @@ const (
 	callbackEntryTokenKey = "t"
 
 	// Mined mark bins, stamped by BatchMarkMined once the txid is in a block
-	// and read back by AddReturningMined for late registration recovery.
+	// and read back by AddServingLate for late registration recovery.
 	// Short names keep the record small; the mark is mostly the path
 	// (0.5-0.7 KB for a 32k- to 1M-leaf subtree).
 	minedBlockBin   = "mb" // block hash, display-order hex
@@ -83,17 +84,19 @@ func NewRegistrationStore(client *AerospikeClient, setName string, maxRetries, r
 const addCASMaxAttempts = 5
 
 // Add registers a (callbackURL, callbackToken) entry for a txid. It is
-// AddReturningMined with the mined mark discarded; see there for the storage
-// shape, concurrency and TTL notes.
+// AddServingLate without a serve callback; see there for the storage shape,
+// concurrency and TTL notes.
 func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) error {
-	_, _, err := s.AddReturningMined(txid, callbackURL, callbackToken)
+	_, err := s.AddServingLate(txid, callbackURL, callbackToken, nil)
 	return err
 }
 
-// AddReturningMined registers a (callbackURL, callbackToken) entry for a txid
-// and returns the record's mined mark when the block path has already stamped
-// one (BatchMarkMined). The mark comes from the Get the CAS loop performs
-// anyway, so a late registration costs no extra round trip to detect.
+// AddServingLate registers a (callbackURL, callbackToken) entry for a txid.
+// When the record carries a mined mark (BatchMarkMined) and this call adds
+// the URL, it is a late registration: serveLate runs between the CAS loop's
+// Get and its Put, and the Put happens only if it succeeded. The mark comes
+// from that Get, so a late registration costs no extra round trip to detect.
+// A URL already present is not late and drops the mark (see the interface).
 //
 // Storage shape: callbacksBin holds an Aerospike CDT list of map entries
 // {u: url, t: token}. Set-semantics (one entry per URL) are enforced via a
@@ -114,17 +117,19 @@ func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) err
 // EXPECT_GEN_EQUAL. A concurrent writer that wins our race trips
 // GENERATION_ERROR / KEY_EXISTS_ERROR and we re-read and re-decide.
 //
-// TTL: an existing record keeps its TTL (TTLDontUpdate). The update path
-// used to write Expiration 0, which means "namespace default-ttl" — and the
-// shipped aerospike.conf sets default-ttl 0, never expire — so a /watch that
-// landed after the block path had set the post-mine TTL silently made the
-// record permanent. A new record still takes the namespace default.
-func (s *aerospikeRegistration) AddReturningMined(txid, callbackURL, callbackToken string) (MinedMark, bool, error) {
+// TTL: a late registration (a new URL on a mined record) keeps the record's
+// post-mine TTL (TTLDontUpdate). Every other write uses Expiration 0, the
+// namespace default-ttl (never expire in the shipped aerospike.conf): a new
+// record, a new URL before mining, and a URL watching the txid again — the
+// last re-arms a mined record so a reorged tx is still watched when it is
+// mined again past the post-mine TTL.
+func (s *aerospikeRegistration) AddServingLate(txid, callbackURL, callbackToken string, serveLate func(MinedMark) error) (bool, error) {
 	key, err := as.NewKey(s.client.Namespace(), s.setName, txid)
 	if err != nil {
-		return MinedMark{}, false, fmt.Errorf("failed to create key: %w", err)
+		return false, fmt.Errorf("failed to create key: %w", err)
 	}
 
+	var served *MinedMark
 	for attempt := 0; attempt < addCASMaxAttempts; attempt++ {
 		record, err := s.client.Client().Get(s.client.ReadPolicy(), key,
 			callbacksBin, minedBlockBin, minedHeightBin, minedSubtreeBin, minedPathBin)
@@ -133,7 +138,7 @@ func (s *aerospikeRegistration) AddReturningMined(txid, callbackURL, callbackTok
 			if errors.As(err, &asErr) && asErr.Matches(astypes.KEY_NOT_FOUND_ERROR) {
 				record = nil
 			} else {
-				return MinedMark{}, false, fmt.Errorf("failed to read registration: %w", err)
+				return false, fmt.Errorf("failed to read registration: %w", err)
 			}
 		}
 
@@ -167,9 +172,22 @@ func (s *aerospikeRegistration) AddReturningMined(txid, callbackURL, callbackTok
 		}
 		if !found {
 			if s.maxCallbacksPerTxID > 0 && len(entries) >= s.maxCallbacksPerTxID {
-				return MinedMark{}, false, ErrMaxCallbacksPerTxIDExceeded
+				return false, ErrMaxCallbacksPerTxIDExceeded
 			}
 			next = append(next, encodeCallbackEntry(callbackURL, callbackToken))
+		}
+
+		late := mined && !found
+		if late && serveLate != nil && (served == nil || !sameMark(*served, mark)) {
+			// Serve before the write: if it fails nothing is stored and the
+			// client's retry is late again. A CAS retry serves again only if
+			// the mark changed meanwhile (a re-mine, or the same block split
+			// into subtrees differently, whose block path ran before this URL
+			// was written and so did not serve it).
+			if err := serveLate(mark); err != nil {
+				return false, err
+			}
+			served = &mark
 		}
 
 		wp := s.client.WritePolicy(s.maxRetries, s.retryBaseMs)
@@ -181,12 +199,26 @@ func (s *aerospikeRegistration) AddReturningMined(txid, callbackURL, callbackTok
 			wp.RecordExistsAction = as.UPDATE
 			wp.GenerationPolicy = as.EXPECT_GEN_EQUAL
 			wp.Generation = generation
-			// Keep whatever TTL the record carries: a post-mine TTL set by the
-			// block path must survive a late registration.
-			wp.Expiration = as.TTLDontUpdate
+			// A new URL on a mined record is a late registration: it is served
+			// from the mark, so keep the post-mine TTL the block path set
+			// (Expiration 0 would mean the namespace default-ttl, never-expire
+			// in the shipped aerospike.conf). Every other update re-arms the
+			// record as before — in particular a URL watching the txid again,
+			// which is how a subscriber follows its tx after a reorg.
+			if late {
+				wp.Expiration = as.TTLDontUpdate
+			}
 		}
 
 		bins := as.BinMap{callbacksBin: next}
+		if found && mined {
+			// A URL already on a mined record watching again is following its
+			// tx after a reorg, so the mark may name an orphaned block. Drop it
+			// along with the re-arm; the next mine stamps a fresh one.
+			for _, b := range []string{minedBlockBin, minedHeightBin, minedSubtreeBin, minedPathBin} {
+				bins[b] = nil
+			}
+		}
 		if err := s.client.Client().Put(wp, key, bins); err != nil {
 			var asErr *as.AerospikeError
 			if errors.As(err, &asErr) {
@@ -195,13 +227,18 @@ func (s *aerospikeRegistration) AddReturningMined(txid, callbackURL, callbackTok
 					continue
 				}
 			}
-			return MinedMark{}, false, fmt.Errorf("failed to add registration: %w", err)
+			return false, fmt.Errorf("failed to add registration: %w", err)
 		}
-		return mark, mined, nil
+		return late || served != nil, nil
 	}
 	// Persistent contention: surface as a transient error rather than silently
 	// dropping the registration. The caller may retry.
-	return MinedMark{}, false, fmt.Errorf("failed to add registration: generation contention after %d attempts", addCASMaxAttempts)
+	return false, fmt.Errorf("failed to add registration: generation contention after %d attempts", addCASMaxAttempts)
+}
+
+// sameMark reports whether two marks carry the same proof.
+func sameMark(a, b MinedMark) bool {
+	return a.BlockHash == b.BlockHash && a.SubtreeIndex == b.SubtreeIndex && bytes.Equal(a.Path, b.Path)
 }
 
 // parseMinedMark decodes the mined mark bins of a registration record. A

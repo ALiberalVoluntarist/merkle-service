@@ -25,9 +25,10 @@ hand at zero additional round trips.
 
 - `RegistrationStore` gains `BatchMarkMined(marks, ttl)` — the post-mine TTL
   plus a mined mark (block hash, height, subtree index, single-tx STUMP) in the
-  same batched write — and `AddReturningMined(txid, url, token)` — `Add` that
-  also returns the record's mark. Existing method signatures are unchanged;
-  `Add` delegates. Aerospike stores the mark in four bins; the SQL backend adds
+  same batched write — and `AddServingLate(txid, url, token, serveLate)` —
+  `Add` that, for a late registration, calls `serveLate(mark)` before writing
+  the URL and writes only if it succeeded. Existing method signatures are
+  unchanged; `Add` delegates. Aerospike stores the mark in four bins; the SQL backend adds
   four nullable columns (migration 0010).
 - The subtree worker builds a single-tx STUMP per registered txid (one
   `stump.Build` with a one-entry index map over the tree it already built),
@@ -37,10 +38,17 @@ hand at zero additional round trips.
   `STUMP` carrying the path inline (new `CallbackTopicMessage.StumpInline`)
   and a `BLOCK_PROCESSED` with `expectedSubtreeIndices` = that subtree, both
   `BypassDedup`. callback-delivery prefers `StumpInline` over `StumpRef`.
-- `Add` on an existing record keeps its TTL (`TTLDontUpdate`). Before, the
-  update path wrote Expiration 0 = namespace default-ttl = never expire in the
-  shipped `aerospike.conf`, so a late `/watch` silently made a post-mine record
-  permanent.
+- Only a URL the record does not yet hold counts as late: a URL watching the
+  txid again (e.g. a subscriber re-watching an orphaned block's txs) gets no
+  recovery callbacks, drops the mark (it may name an orphaned block) and, on
+  Aerospike, re-arms the record as before.
+- The recovery pair is published before the URL is written. If it cannot be
+  queued, nothing is stored and `/watch` answers 503, so the retry is late
+  again.
+- A late `Add` (new URL on a marked record) keeps the record's TTL
+  (`TTLDontUpdate`). Otherwise the update path's Expiration 0 = namespace
+  default-ttl = never expire in the shipped `aerospike.conf` would make every
+  late-registered record permanent.
 - Config `block.lateRegistrationRecovery` (env
   `BLOCK_LATE_REGISTRATION_RECOVERY`), default false (opt-in: upgrade
   callback-delivery first), gating stamping, re-read and serving together.

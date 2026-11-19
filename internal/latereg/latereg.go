@@ -24,9 +24,10 @@ type Publisher interface {
 // BLOCK_PROCESSED whose expected set names just that subtree. Both carry the
 // TxIDSetHash of {txid}, so their dedup keys never collide with the subtree's
 // regular callbacks to the same URL (which would otherwise suppress whichever
-// arrived second), and both bypass the delivery-side dedup check so a
-// repeated late /watch for the same txid — e.g. after a failed delivery — is
-// served again, like /reprocess output.
+// arrived second), and both bypass the delivery-side dedup check so a retry
+// after a failed publish (nothing was stored, so the retry is late again)
+// is served again, like /reprocess output. A /watch from a URL already on the
+// record is not late and is not served from the mark.
 //
 // No block enrichment (merkle root, coinbase BUMP) is attached: the api-server
 // has no block metadata. The consumer falls back to a datahub for it, exactly

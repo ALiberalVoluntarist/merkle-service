@@ -36,11 +36,16 @@ type MinedMark struct {
 // (txid, url) pair refreshes the token and is otherwise a no-op.
 type RegistrationStore interface {
 	Add(txid, callbackURL, callbackToken string) error
-	// AddReturningMined is Add that also returns the record's mined mark, as
-	// read in the same round trip Add already spends, so the caller can tell
-	// a registration that arrived after its block was processed and serve it.
-	// mined is false when no mark has been stamped.
-	AddReturningMined(txid, callbackURL, callbackToken string) (mark MinedMark, mined bool, err error)
+	// AddServingLate is Add that also serves a late registration: when the
+	// record carries a mined mark and this call adds the URL (it was not yet
+	// registered), it calls serveLate(mark) before writing the URL and writes
+	// it only if serveLate returns nil — so a failed serve stores nothing and
+	// the client's retry is late again. serveLate's error is returned as is.
+	// A nil serveLate writes as usual. late reports a late registration.
+	// A URL already on the record is not late: it is not served and it drops
+	// the mark, which may name an orphaned block (a subscriber re-watching
+	// after a reorg); the next mine stamps a fresh one.
+	AddServingLate(txid, callbackURL, callbackToken string, serveLate func(MinedMark) error) (late bool, err error)
 	Get(txid string) ([]CallbackEntry, error)
 	BatchGet(txids []string) (map[string][]CallbackEntry, error)
 	UpdateTTL(txid string, ttl time.Duration) error

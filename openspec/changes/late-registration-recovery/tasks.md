@@ -2,14 +2,14 @@
 
 ## 1. Store
 
-- [x] 1.1 `store.MinedMark`; `RegistrationStore.AddReturningMined` and
+- [x] 1.1 `store.MinedMark`; `RegistrationStore.AddServingLate` and
       `BatchMarkMined` (existing signatures unchanged, `Add` delegates)
 - [x] 1.2 Aerospike: mark bins `mb`/`mh`/`ms`/`mp`; `BatchMarkMined` as
-      TouchOp + 4 PutOps per chunk; `AddReturningMined` reads the bins in the
-      CAS loop's Get; update path uses `TTLDontUpdate`
+      TouchOp + 4 PutOps per chunk; `AddServingLate` reads the bins in the
+      CAS loop's Get; a late Add (new URL on a marked record) uses `TTLDontUpdate`
 - [x] 1.3 SQL: migration `0010_registration_mined_mark.sql` (four nullable
-      columns); `readMinedMark`; `BatchMarkMined` as a prepared per-row UPDATE
-      in one transaction
+      columns); `readMinedMark`; `BatchMarkMined` as a set-wise UPDATE per
+      chunk of rows
 
 ## 2. Block path
 
@@ -28,7 +28,7 @@
 
 ## 4. API and wiring
 
-- [x] 4.1 `handleWatch` uses `AddReturningMined`; publishes the pair when a
+- [x] 4.1 `handleWatch` uses `AddServingLate`; publishes the pair when a
       mark is present and recovery is on; 503 when the pair cannot be queued
 - [x] 4.2 `Server.SetLateRegistrationDeps`; callback producer in
       `cmd/api-server` and `cmd/merkle-service`
@@ -57,4 +57,9 @@
 - [x] 6.4 api: 503 on recovery publish failure
 - [x] 6.5 config: default false; rollout order documented
 - [x] 6.6 specs: delta headings match the base specs; callback-dedup delta
-
+- [x] 6.7 store: a URL already on the record is not late (not served),
+      drops the mark, and on Aerospike re-arms the record
+      as before; SQLite, Aerospike and Postgres tests for the re-watch
+- [x] 6.8 store/api: the recovery pair is published before the URL is
+      written (`AddServingLate`); a failed publish stores nothing, so the
+      retry is late again

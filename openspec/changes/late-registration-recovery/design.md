@@ -49,16 +49,20 @@ steps per registered txid.
 ### 2. Piggyback on the post-mine TTL write
 
 `BatchMarkMined` replaces `BatchUpdateTTL` on the block path: the same
-`BatchOperate` per chunk, with four `PutOp`s added to the `TouchOp`. SQL does a
-prepared per-row `UPDATE` in one transaction (the marked set is the registered
-txids, small). Both stay best-effort, like the TTL write they extend: a failed
+`BatchOperate` per chunk, with four `PutOp`s added to the `TouchOp`. SQL does
+one set-wise `UPDATE` per chunk of rows, joining a derived table built with
+`SELECT ... UNION ALL SELECT ...` (with `$N::type` casts on Postgres), so a large registrant set is a few statements, not one
+round trip per row. Both stay best-effort, like the TTL write they extend: a failed
 mark means the record simply carries none.
 
 ### 3. Read the mark inside Add
 
-`AddReturningMined` returns what the CAS loop's `Get` already fetched (four
-extra bins on the same read). `Add` keeps its signature and delegates, so
-every other caller and both backends are unchanged except for the new method.
+`AddServingLate` uses what the CAS loop's `Get` already fetched (four extra
+bins on the same read) to tell a late registration, and calls the caller's
+`serveLate(mark)` between that `Get` and the `Put` (SQL: inside the
+transaction, before the URL insert), writing only if it succeeded. A CAS retry
+does not serve the same proof twice. `Add` keeps its signature and delegates, so every other
+caller and both backends are unchanged except for the new method.
 
 ### 4. STUMP inline on the callback topic; BypassDedup on both messages
 
@@ -83,13 +87,41 @@ txids (a small BatchGet) and serves any URL the groups did not cover with the
 same pair. A `/watch` that lands after the mark write is served by `/watch`
 itself. The re-read is skipped on `/reprocess`, which is scoped to one URL.
 
-### 6. Fix the TTL reset in Add
+### 6. Late means a new URL; only a late Add keeps the TTL
 
-`Add`'s update path wrote `Expiration 0`, which Aerospike reads as "namespace
+A mark says the block was processed, not that this URL missed it. A URL the
+record already holds was in the registrant set when the block path ran, so a
+second `/watch` from it is not late: it returns no mark and publishes nothing.
+This matters after a reorg, when a subscriber re-watches an orphaned block's
+txs: serving it from the mark would hand back the orphaned block's proof. The
+re-watch also drops the mark, since it may name the orphaned block; the next
+mine stamps a fresh one. A later new URL is then not served until that mine,
+which is the pre-change behavior.
+
+Because a URL already present is not late, a failed publish must not leave
+the URL behind, so the pair is published before the URL is written: if the
+publish fails nothing is stored and `/watch` answers 503, and the client's
+retry is late again. On Aerospike a CAS retry serves again only if the mark
+changed in between — another block (a re-mine), or the same block split into
+subtrees differently — since that block path ran before this URL was written
+and so did not serve it; on SQL the parent-row lock makes the
+block path wait for the commit and serve the URL from its re-read. (An undo
+after the write was tried and dropped: a
+concurrent /watch by the same URL could make the undo delete a registration
+it no longer owned.) If the publish succeeds but the write fails, `/watch`
+answers 500 and the retry publishes the pair again; both messages bypass
+dedup, so the subscriber sees a duplicate it already handles idempotently.
+On Postgres the publish runs under the parent-row lock for that one txid.
+
+`Add`'s update path writes `Expiration 0`, which Aerospike reads as "namespace
 default-ttl"; the shipped `aerospike.conf` sets `default-ttl 0`, never expire.
-A `/watch` after mining therefore made the record permanent. The update path
-now uses `TTLDontUpdate`; record creation keeps the namespace default. The SQL
-backend never touched `expires_at` on re-add and is unchanged.
+For a re-watch that re-arm is wanted — the record must outlive the post-mine
+TTL until the tx is mined again — and is kept as is. A late `Add` (new URL on
+a marked record) instead uses `TTLDontUpdate`, so serving late registrations
+does not turn their records permanent. Record creation keeps the namespace
+default. The SQL backend never touches `expires_at` in `Add` (re-arming there
+is bsv-blockchain/merkle-service#281); it probes the URL when the row is
+mined so the late/not-late rule and the mark drop hold the same way.
 
 ### 7. One flag, default off
 
